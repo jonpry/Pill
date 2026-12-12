@@ -174,7 +174,7 @@ void rot_back(string a, SList **pl, set<SList*> *parents){
     if(parents)
        parents->insert(l);
     for(auto it=l->m_list.begin(); it!=l->m_list.end(); it++)
-       if(*it && parents->find(*it) == parents->end())
+       if(*it && (!parents || parents->find(*it) == parents->end()))
           rot_back(a,&(*it),parents);
     if(parents)
        parents->erase(l);

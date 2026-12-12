@@ -126,7 +126,7 @@ class SList {
      for(auto it=m_list.begin(); it!=m_list.end(); it++){
         if(*it){
            if(*it != this)//printed.find(*it)==printed.end())
-              if(stack->find(*it) == stack->end())
+              if(!stack || stack->find(*it) == stack->end())
                  (*it)->print(stack);
               else
                  print_token("CIRC!!!!",this);

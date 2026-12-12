@@ -16,6 +16,14 @@
 //along with Pill.  If not, see <http://www.gnu.org/licenses/>.
 
 #include "main.h"
+#include <stdexcept>
+#include <sys/wait.h>
+
+//Decoder consistency checks: throw so one bad function doesn't stop the dump
+struct DecodeError : std::runtime_error { using std::runtime_error::runtime_error; };
+#define CHECK_STR2(x) #x
+#define CHECK_STR(x) CHECK_STR2(x)
+#define CHECK(c) do { if(!(c)) throw DecodeError(__FILE__ ":" CHECK_STR(__LINE__) ": " #c); } while(0)
 #include "args.hxx"
 
 //TODO: there are 2 versions of the header with some kind of offset difference. 
@@ -33,6 +41,54 @@ uint8_t *buf;
 fs::path output_dir;
 set<uint64_t> consumed;
 map<uint64_t,SList*> frompos;
+
+//SKILL++ (Scheme mode) support. Closures and methods carry no name word: a
+//function's code starts with its argument symbols. Variables are addressed
+//by frame depth and 1-based index (RefSLocalVar idx, RefSLexVar depth idx),
+//where frames follow the closure nesting (LoadFunction/MakeClosure).
+bool g_nameless = false;                  //functions have no name word
+map<uint64_t,uint64_t> cell_to_start;     //function cell address -> code word index
+map<uint64_t,vector<string>> func_args;   //code word index -> argument names
+map<uint64_t,uint64_t> func_parent;       //code word index -> enclosing function's
+map<uint64_t,string> func_names;          //code word index -> name (--names file)
+map<uint64_t,uint64_t> func_body;         //code word index -> word index where code starts
+map<uint64_t,vector<string>> func_proto;  //code word index -> parameter list as printed
+uint64_t cur_func = 0;                    //code word index of the function being decoded
+int pending_default = -1;                 //slot tested by the defaults prologue's unbound check
+
+string var_name(uint32_t depth, uint32_t idx){
+   //functions without parameters get no frame of their own: their variable
+   //references address the enclosing function's frame
+   uint64_t f = cur_func;
+   auto up = [&](){
+      auto it = func_parent.find(f);
+      if(it == func_parent.end()) return false;
+      f = it->second;
+      return true;
+   };
+   while(func_args[f].empty())
+      if(!up()) return "var_" + to_string(depth) + "_" + to_string(idx);
+   for(uint32_t d=0; d < depth; d++){
+      if(!up())
+         return "lexvar_" + to_string(depth) + "_" + to_string(idx);
+      while(func_args[f].empty())
+         if(!up()) return "lexvar_" + to_string(depth) + "_" + to_string(idx);
+   }
+   auto &a = func_args[f];
+   if(idx >= 1 && idx <= a.size())
+      return a[idx-1];
+   return "var_" + to_string(depth) + "_" + to_string(idx);
+}
+
+string func_label(uint64_t start, int depth=0){
+   auto it = func_names.find(start);
+   if(it != func_names.end())
+      return it->second;
+   auto p = func_parent.find(start);
+   if(p != func_parent.end() && depth < 32)
+      return func_label(p->second, depth+1) + ".lambda_" + to_hex(start);
+   return "lambda_" + to_hex(start);
+}
 
 const char *codeNames[] = {"Inline Literal", "FuncCall", "KCompile", "SCompile",  
                            "GetProp", "PutProp", "Pop", "Push", 
@@ -146,21 +202,36 @@ SList* print_obj(uint64_t old_adr){
       return new SList(0,"nil");
    }
    uint8_t *obj = (uint8_t*)(pgmap[PAGE(old_adr)] + OFS(old_adr));
-   assert(pgmap.find(PAGE(old_adr)) != pgmap.end());
+   CHECK(pgmap.find(PAGE(old_adr)) != pgmap.end());
 
    switch(typmap[PAGE(old_adr)]){
       case FUN_TYPE: {
          return new SList(old_adr,"anon_func_" + to_hex(old_adr));
          } break;
       case LIST_TYPE: {
-//         printf("List\n");
-//         printf("Lis1 0x%lx\n", *(uint64_t*)&obj[8]);
-//         printf("Lis2 0x%lx\n", *(uint64_t*)&obj[0x10]);
-
+         //quoted literal list: walk the cdr chain and print as '(a b ...)
+         //(inner lists without their own quote)
          vector<SList*> list;
-         list.push_back(print_obj(*(uint64_t*)&obj[8]));
-         list.push_back(print_obj(*(uint64_t*)&obj[0x10]));
-         return new SList(old_adr,"static_list_" + to_string(old_adr), &list); 
+         uint64_t a = old_adr;
+         int guard = 0;
+         while(a && guard++ < 100000){
+            a &= ~0x7ul;
+            if(pgmap.find(PAGE(a)) == pgmap.end() || typmap[PAGE(a)] != LIST_TYPE){
+               list.push_back(new SList(0,"."));
+               list.push_back(print_obj(a));
+               break;
+            }
+            uint8_t *o = (uint8_t*)(pgmap[PAGE(a)] + OFS(a));
+            SList *car = print_obj(*(uint64_t*)&o[8]);
+            if(car->m_atom == "'" && !car->m_tgt)
+               car->m_atom = "";
+            list.push_back(car);
+            a = *(uint64_t*)&o[0x10];
+         }
+         SList *r = new SList(old_adr,"'", &list);
+         r->m_forceparen = true;
+         r->m_escape = false;
+         return r;
          } break;
       case FLO_TYPE: {
          double d = *(double*)&obj[8];
@@ -176,10 +247,7 @@ SList* print_obj(uint64_t old_adr){
          uint64_t ofst=*(uint64_t*)&obj[8] - orig_strtab + strtab;
          printf("Sym:\"%s\"", &buf[ofst]);
          consumed.insert(ofst);
-         char sym[64];
-         assert(strlen((char*)&buf[ofst]) < 64);
-         sprintf(sym,"%s",(char*)&buf[ofst]);
-         return new SList(ofst,sym);
+         return new SList(ofst,string((char*)&buf[ofst]));
          } break;
       default:
          printf("Ukn Type: %d\n", typmap[PAGE(old_adr)]);
@@ -194,7 +262,7 @@ SList* print_obj(uint64_t old_adr){
              (*it)->print(); \
           }\
         }\
-        assert(!stack.empty()); \
+        CHECK(!stack.empty()); \
         dst.push_back(stack.back()); \
         stack.pop_back(); \
    }\
@@ -267,6 +335,18 @@ SList* printins(uint64_t *pofst, vector<SList*> &stack,bool force_sym=false, int
 
     type = codeTypes[code>>1];
 
+    if(g_nameless && code == 0x29){
+        //SKILL++ defaults prologue: "if this parameter is unbound" (pops
+        //the parameter); the following SetSLocalVar gives its default
+        iprintf(indent+1,"SDefault if unbound (skip %u)\n", u32);
+        if(stack.size()){
+           pending_default = 1;
+           stack.pop_back();
+        }
+        ret = 0;
+        goto done;
+    }
+
     if (type == 0x1c) {
       iprintf(indent+1,"%d\n",u32);
       ret = new SList(*pofst,"int_1c");
@@ -315,6 +395,10 @@ SList* printins(uint64_t *pofst, vector<SList*> &stack,bool force_sym=false, int
           name = "cons";
       else if(u8 == 0x15)
           name = "eq";
+      else if(u8 == 0x16)
+          name = "neq";      //inferred: follows eq like nequalsp follows equalsp
+      else if(u8 == 0x1f)
+          name = "numberp";  //inferred from use on spacing values; unverified
       else if(u8 == 0x19)
           name = "notp"; 
       else if(u8 == 0xf)
@@ -335,7 +419,17 @@ SList* printins(uint64_t *pofst, vector<SList*> &stack,bool force_sym=false, int
           name = "return";
 
       reverse(args.begin(),args.end());
-      ret=new SList(*pofst,name,&args);
+      if(name == "arrayindex" && args.size() == 3){
+         //table/array store: tbl[key] = value
+         vector<SList*> idx(args.begin(), args.begin()+2);
+         SList *ref = new SList(0,name,&idx);
+         vector<SList*> sargs;
+         sargs.push_back(ref);
+         sargs.push_back(args[2]);
+         ret=new SList(*pofst,"setq",&sargs);
+         ret->m_funccall = true;
+      } else
+         ret=new SList(*pofst,name,&args);
       if(do_push) 
          stack.push_back(ret);
       goto done;
@@ -567,7 +661,7 @@ SList* printins(uint64_t *pofst, vector<SList*> &stack,bool force_sym=false, int
         for(tofst=(*pofst)+8; tofst < bofst + u32*8 + fludge + (u8==0xc?-8:0); tofst+=8){
            uint64_t hofst = tofst;
            args.push_back(printins(&tofst,tstack,false,indent+1));
-           assert(tofst);
+           CHECK(tofst);
            i++;
            iprintf(indent+1,"%s: %d %ld %d %ld %ld\n", u8==0xc?"ELSE":"THEN",i, (tofst - bofst)/8, u32, args.size(), tstack.size());
         }
@@ -635,7 +729,7 @@ SList* printins(uint64_t *pofst, vector<SList*> &stack,bool force_sym=false, int
       if(u8 == 0 && code == 0x3b){ //Verify fun
          //if(do_push) 
          //  stack.push_back(stack.back());
-         assert(stack.size());
+         CHECK(stack.size());
          ret = stack.back();
          goto done;
       }
@@ -743,7 +837,7 @@ SList* printins(uint64_t *pofst, vector<SList*> &stack,bool force_sym=false, int
          goto done;
       }
 
-      assert(false);
+      CHECK(false);
       
     }else if(type == 0x1d || type == 0x3){
         iprintf(indent+1,"Load pcrel: type: 0x%X u8: 0x%X code: 0x%X u32: 0x%X @0x%lX\n",type,u8, code, u32, (*pofst-arytab)/8); 
@@ -763,7 +857,7 @@ SList* printins(uint64_t *pofst, vector<SList*> &stack,bool force_sym=false, int
     }else if(type == 0x1a){
         //Load constant //TODO: true
         iprintf(indent+1,"Create nil 0x%X 0x%lX, 0x%X @0x%lX\n",u8, u48, code, (*pofst-arytab)/8);
-        assert(u8 == 0x51 || u8 == 0xB1 || u8 == 0 || u8 == 0xa2);
+        CHECK(u8 == 0x51 || u8 == 0xB1 || u8 == 0 || u8 == 0xa2);
         ret = 0;
         if(code == 0x81)
            ret = new SList(*pofst,"nil");
@@ -786,7 +880,7 @@ SList* printins(uint64_t *pofst, vector<SList*> &stack,bool force_sym=false, int
            for(auto it=args.begin(); it!=args.end(); it++){
              (*it)->print();
            }
-           assert(false);
+           CHECK(false);
         } 
 
         iprintf(indent+1,"SCall: 0x%X 0x%X 0x%X 0x%X %s\n",type,u8, code, u32, stack.back()->m_atom.c_str());
@@ -796,7 +890,25 @@ SList* printins(uint64_t *pofst, vector<SList*> &stack,bool force_sym=false, int
 
         stack.pop_back();
         stack.push_back(ret); 
-        assert(do_push);
+        CHECK(do_push);
+        goto done;
+    }else if(type == 0x2 && g_nameless && u8 == 0x4E){
+        //SKILL++: call the closure under the arguments (how let/lambda forms
+        //compile): pop u32 args, then the function
+        iprintf(indent+1,"ICall closure: %u args\n", u32);
+        vector<SList*> args;
+        for(uint32_t i=0; i < u32; i++)
+           MOV_TO_STACK(args);
+        reverse(args.begin(),args.end());
+        CHECK(!stack.empty());
+        SList *fn = stack.back();
+        stack.pop_back();
+        string fname = fn->m_atom;
+        if(fname.rfind("function(",0) == 0 && fname.back() == ')')
+           fname = fname.substr(9, fname.size()-10);
+        ret = new SList(*pofst, fname, &args);
+        ret->m_funccall = true;
+        stack.push_back(ret);
         goto done;
     }else if(type == 0x2){
         //Appears related to optional
@@ -808,10 +920,10 @@ SList* printins(uint64_t *pofst, vector<SList*> &stack,bool force_sym=false, int
         ret = new SList(*pofst,"@optional");
         ret->m_list.push_back(li);
 
-        assert(!stack.empty()); 
+        CHECK(!stack.empty()); 
         stack.pop_back();
         stack.push_back(ret); 
-        assert(do_push);
+        CHECK(do_push);
         goto done;
     }else if(type == 0xa){
         //Lots of different types of calls
@@ -820,10 +932,10 @@ SList* printins(uint64_t *pofst, vector<SList*> &stack,bool force_sym=false, int
         MOV_TO_STACK(args);
         reverse(args.begin(),args.end());
         ret=new SList(*pofst,"ncall",&args);
-        assert(!stack.empty()); 
+        CHECK(!stack.empty()); 
         stack.pop_back();
         stack.push_back(ret); 
-        assert(do_push);
+        CHECK(do_push);
         goto done;
     }else if(type == 0xd){
         //u8 is nops, u32 is pc+ofst to symbol table
@@ -840,7 +952,7 @@ SList* printins(uint64_t *pofst, vector<SList*> &stack,bool force_sym=false, int
         }
         iprintf(indent+1,"Let: 0x%X 0x%X 0x%X 0x%lX @0x%lX\n",type,u8, code, u48, (*pofst-arytab)/8);
         if(!prog){
-           assert(stack.size()>=u8); 
+           CHECK(stack.size()>=u8); 
            stack.resize((stack.size()>=u8)?stack.size()-u8:0);
         }
         ret = new SList(*pofst,prog?"prog":"let",&v);
@@ -879,7 +991,7 @@ SList* printins(uint64_t *pofst, vector<SList*> &stack,bool force_sym=false, int
            for(uint64_t tofst=*pofst+8; tofst < bofst + u32*8 -8; tofst+=8){
               //uint64_t hofst = tofst;
               args.push_back(printins(&tofst,tstack,false,indent+1));
-              assert(tofst);
+              CHECK(tofst);
               i++;
               iprintf(indent+1,"%s: %d %ld %d %ld %ld\n", u8==0xc?"ELSE":"THEN",i, (tofst - bofst)/8, u32, args.size(), tstack.size());
            }
@@ -894,6 +1006,46 @@ SList* printins(uint64_t *pofst, vector<SList*> &stack,bool force_sym=false, int
               stack.push_back(ret);
         }
 
+        goto done;
+    }else if(type == 0x1e){
+        //RefSLocalVar idx, RefSLexVar depth idx, LRefLexVar depth idx
+        uint32_t depth = (code>>1) == 0x47 ? 0 : u8;
+        string v = var_name(depth, u32);
+        iprintf(indent+1,"%s: depth %u idx %u -> %s\n", codeNames[code>>1], depth, u32, v.c_str());
+        ret = new SList(*pofst, v);
+        if(do_push)
+           stack.push_back(ret);
+        goto done;
+    }else if(type == 0x21 && g_nameless){
+        //DefSLocalVar / SetSLocalVar idx, SetSLexVar depth idx: pop one value
+        uint32_t depth = (code>>1) == 0xc ? u8 : 0;
+        string v = var_name(depth, u32);
+        iprintf(indent+1,"%s: depth %u idx %u -> %s\n", codeNames[code>>1], depth, u32, v.c_str());
+        vector<SList*> args;
+        //synthetic nodes get offset 0: a child's offset is marked consumed,
+        //and sharing the statement's own offset would drop the statement
+        args.push_back(new SList(0, v));
+        if(stack.size())
+           MOV_TO_STACK(args);
+        ret = new SList(*pofst, "setq", &args);
+        ret->m_funccall = true;
+        if(pending_default >= 0){
+           //unless(boundp('v) v = default)
+           pending_default = -1;
+           vector<SList*> bargs;
+           bargs.push_back(new SList(0, "'" + v));
+           SList *bp = new SList(0, "boundp", &bargs);
+           bp->m_funccall = true;
+           vector<SList*> uargs;
+           uargs.push_back(bp);
+           ret->m_ofst = 0;
+           uargs.push_back(ret);
+           ret = new SList(*pofst, "unless", &uargs);
+           ret->m_funccall = true;
+           goto done;      //a statement: don't leave it on the stack
+        }
+        if(do_push)
+           stack.push_back(ret);
         goto done;
     }else if(type == 0x21){
         iprintf(indent+1,"SetVar: 0x%X 0x%X 0x%X 0x%lX @0x%lX\n",type,u8, code, u48, (*pofst-arytab)/8);   
@@ -924,9 +1076,13 @@ SList* printins(uint64_t *pofst, vector<SList*> &stack,bool force_sym=false, int
         uint64_t lofst = *pofst+(u32)*8;
         SList *t = printins(&lofst,tstack,true,indent+1);
         uint64_t adr=0;
-        assert(sscanf(t->m_atom.c_str(),"anon_func_%lx", &adr)==1);
-        adr -= 0x20;
-        ret = new SList(*pofst,"loadfunc_" + to_string(u32) + "_anon_func_" + to_hex(adr));
+        CHECK(sscanf(t->m_atom.c_str(),"anon_func_%lx", &adr)==1);
+        if(cell_to_start.count(adr))
+           ret = new SList(*pofst,"function(" + func_label(cell_to_start[adr]) + ")");
+        else {
+           adr -= 0x20;
+           ret = new SList(*pofst,"loadfunc_" + to_string(u32) + "_anon_func_" + to_hex(adr));
+        }
         if(do_push)
            stack.push_back(ret); 
         goto done;
@@ -943,13 +1099,25 @@ void dump_func(uint64_t ofst, Func func, string single_func){
    vector<SList*> stack;
    vector<SList*> exprs;
    printf("\n\n*****Begin op dump*****\n\n");
+   uint64_t func_index = (ofst-arytab)/8;
+   cur_func = func_index;
    uint64_t nofst = ofst;//*(uint64_t*)&buf[ofst];
-   name = printins(&nofst,stack,true,0);
+   if(g_nameless){
+      name = new SList(0, func_label(func_index));
+   } else {
+      name = printins(&nofst,stack,true,0);
+      ofst += 8;
+   }
    name->m_forceparen=true;
    printf("CD: Name %s\n", name->m_atom.c_str());
    if(single_func != "" && name->m_atom != single_func)
       return;
-   ofst += 8;
+   if(g_nameless){
+      for(auto &p : func_proto[func_index]){
+         printf("CD: Arg %s\n", p.c_str());
+         name->m_list.push_back(new SList(0, p));
+      }
+   } else
    for(uint32_t i=0; i < func.m_args; i++){
       uint64_t nofst = ofst;//*(uint64_t*)&buf[ofst];
       SList *arg = printins(&nofst,stack,true,0);
@@ -963,7 +1131,10 @@ void dump_func(uint64_t ofst, Func func, string single_func){
    consumed.insert(0);
    
 
-   for(uint32_t i=1+func.m_args; i < func.m_len; i++){
+   uint64_t body_start = g_nameless ? func_body[func_index] - func_index : 1 + func.m_args;
+   if(g_nameless)
+      ofst = arytab + func_body[func_index]*8;
+   for(uint32_t i=body_start; i < func.m_len; i++){
       SList *plist=0;
       uint64_t tofst=ofst;
       if(plist = printins(&ofst,stack,false,0))
@@ -978,7 +1149,10 @@ void dump_func(uint64_t ofst, Func func, string single_func){
    printf("CD: Name %s\n", name->m_atom.c_str());
    vector<SList*> pruned;
 
-   fs::path output_path = output_dir / (name->m_atom + ".il");
+   //SKILL++ methods/closures don't start with their name (often the first
+   //argument instead), so names repeat: keep every function by adding its
+   //position in the code array
+   fs::path output_path = output_dir / (name->m_atom + "@" + to_hex(func_index) + ".il");
 
    for(auto it=exprs.begin(); it!=exprs.end(); it++){
 #if 1
@@ -1096,8 +1270,11 @@ void dump_func(uint64_t ofst, Func func, string single_func){
    printf("\n");
    fprintf(f,"\n");
    fclose(f);
+   print_reset(0);   //don't let later debug printing write to the closed file
 
-   delete proc;
+   //trees can share nodes, so recursive delete double frees; this is a
+   //short-lived batch tool, so just leak them
+   //delete proc;
    proc = 0;
 
    if(single_func != "")
@@ -1108,11 +1285,15 @@ void dump_func(uint64_t ofst, Func func, string single_func){
 int main(int argc, char** argv){
    vector<uint64_t> strings, syms, lists;
    vector<Func> funcs;
+   vector<uint64_t> func_addrs;
 
    args::ArgumentParser parser("Daenerys - Cadence context decompiler", "To generate code, typically pipe such as: ./daenerys foo.cdn | grep CD: | cut -c 5-");
    args::HelpFlag help(parser, "HELP", "Show this help menu.", {'h', "help"});
    args::ValueFlag<int> max_funcs(parser, "MAX", "Maximum number of functions to process.", {'m',"max-funcs"},-1);
    args::ValueFlag<string> func_name(parser, "FUNC", "Process single function with name.", {'f',"func"},"");
+   args::ValueFlag<string> names_file(parser, "NAMES", "File of 'index name' lines (hex code word index) naming functions, e.g. SKILL++ methods.", {'n',"names"},"");
+   args::Flag recursive(parser, "recursive", "With --index: also process every closure nested in that function.", {'r',"recursive"});
+   args::ValueFlag<string> func_index(parser, "INDEX", "Process only the function whose code starts at this word index (hex, as in @0x... in the dump).", {'i',"index"},"");
 
    args::Positional<string> input(parser, "INPUT", "Input context file.", args::Options::Required);
    args::Positional<string> output(parser, "OUTPUT", "Output directory.", args::Options::Required);
@@ -1224,6 +1405,7 @@ int main(int argc, char** argv){
               printf("Fun3 0x%lx\n", *(uint64_t*)&buf[ofst+0x10]);
               printf("Fun4 0x%lx\n", *(uint64_t*)&buf[ofst+0x18]);
               funcs.push_back(Func(*(uint16_t*)&buf[ofst+6], *(uint16_t*)&buf[ofst+4]));
+              func_addrs.push_back(orig_addr + 0x20 + j * cell_size);
            }
 #endif
            if(cell_type == 0x2) { //List
@@ -1283,20 +1465,201 @@ int main(int argc, char** argv){
    strtab = ofst;
    ofst += nstrings;
  
+   //Some context files (e.g. version 0x259 .pce) have a zero word before
+   //the code array
+   if(*(uint64_t*)&buf[ofst] == 0)
+      ofst += 8;
    arytab = ofst;
+
+   //Function starts, argument names and closure nesting (for SKILL++ files)
+   {
+      auto sym_str = [](uint64_t w) -> string {
+         if(!w || (w & 1)) return "";
+         w &= ~0x7ul;
+         if(pgmap.find(PAGE(w)) == pgmap.end() || typmap[PAGE(w)] != SYM_TYPE) return "";
+         uint8_t *obj = (uint8_t*)(pgmap[PAGE(w)] + OFS(w));
+         uint64_t o = *(uint64_t*)&obj[8] - orig_strtab + strtab;
+         return string((char*)&buf[o]);
+      };
+      auto word = [&](uint64_t i){ return *(uint64_t*)&buf[arytab + i*8]; };
+      vector<uint64_t> starts;
+      uint64_t acc = 0;
+      int lead_eq = 0;
+      for(size_t k=0; k < funcs.size(); k++){
+         starts.push_back(acc);
+         cell_to_start[func_addrs[k]] = acc;
+         uint32_t n = funcs[k].m_args;
+         //no name word if exactly n symbols lead the code
+         uint32_t lead = 0;
+         while(lead < funcs[k].m_len && sym_str(word(acc+lead)) != "") lead++;
+         if(lead == n) lead_eq++;
+         acc += funcs[k].m_len;
+      }
+      g_nameless = lead_eq * 2 > (int)funcs.size();
+      printf("SKILL++ nameless functions: %s (%d of %lu)\n", g_nameless ? "yes" : "no", lead_eq, funcs.size());
+      for(size_t k=0; k < funcs.size(); k++){
+         uint64_t s0 = starts[k] + (g_nameless ? 0 : 1);
+         uint32_t n = funcs[k].m_args;
+         uint64_t end = starts[k] + funcs[k].m_len;
+         vector<string> a, proto;
+         if(g_nameless){
+            //Parameter header: all parameter symbols (the frame slots), then
+            //for @optional/@key an ICall 0x6B marker, the keyword symbols
+            //(?name, @key only), and (optional+key count + 1) default words
+            uint64_t i = s0;
+            while(i < end && sym_str(word(i)) != "") a.push_back(sym_str(word(i++)));
+            uint64_t body = s0 + n;
+            for(uint32_t j=0; j < n && j < a.size(); j++) proto.push_back(a[j]);
+            uint64_t op = i < end ? word(i) : 0;
+            bool spec = (op & 1) && codeTypes[((op & 0xff) & 0xbf)>>1] == 0x2 && ((op >> 8) & 0xff) == 0x6B;
+            if(spec && a.size() > n){
+               uint64_t j = i + 1;
+               vector<string> keys;
+               while(j < end && sym_str(word(j)).size() && sym_str(word(j))[0] == '?')
+                  keys.push_back(sym_str(word(j++)));
+               uint32_t extra = a.size() - n;
+               uint32_t nopt = keys.size() ? keys.size() : extra;
+               uint64_t defs = j;              //one default per optional/key parameter, then one more
+               proto.push_back(keys.size() ? "@key" : "@optional");
+               for(uint32_t q=0; q < nopt; q++){
+                  string pn = a[n+q];
+                  uint64_t dw = word(defs + q);
+                  string dv = !dw ? "nil" : sym_str(dw);
+                  if(dv == "unbound" || dv == "")
+                     proto.push_back(pn);
+                  else
+                     proto.push_back("(" + pn + " " + dv + ")");
+               }
+               if(keys.size() && extra > keys.size()){
+                  proto.push_back("@rest");
+                  for(uint32_t q=keys.size(); q < extra; q++) proto.push_back(a[n+q]);
+               }
+               body = j + nopt + 1;
+               //the defaults prologue starts with an Inline Literal header
+               //(u8 = number of optional/key parameters): skip it
+               if(body < end && (word(body) & 1) && ((word(body) & 0xff) & 0xbf) == 0x1)
+                  body++;
+            } else if(a.size() > n){
+               //@rest without other optional parameters: the rest symbol(s),
+               //literal word(s), then the prologue's Inline Literal header.
+               //Otherwise the extra symbols are code (quoted symbols).
+               uint64_t j = i;
+               while(j < end && !(word(j) & 1)) j++;
+               if(j > i && j < end && ((word(j) & 0xff) & 0xbf) == 0x1){
+                  proto.push_back("@rest");
+                  for(uint32_t q=n; q < a.size(); q++) proto.push_back(a[q]);
+                  body = j + 1;
+               } else
+                  a.resize(n);
+            }
+            func_body[starts[k]] = body;
+         } else {
+            for(uint32_t j=0; j < n; j++)
+               a.push_back(sym_str(word(s0+j)));
+            proto = a;
+            func_body[starts[k]] = s0 + n;
+         }
+         func_args[starts[k]] = a;
+         func_proto[starts[k]] = proto;
+         //closures created by this function
+         for(uint64_t i=func_body[starts[k]]; i < end; i++){
+            uint64_t op = word(i);
+            if(!(op & 1)) continue;
+            uint8_t c = (op & 0xff) & 0xbf;
+            if(codeTypes[c>>1] != 0x1F) continue;
+            uint64_t t = word(i + (uint32_t)(op >> 16)) & ~0x7ul;
+            if(cell_to_start.count(t) && cell_to_start[t] != starts[k])
+               func_parent[cell_to_start[t]] = starts[k];
+         }
+      }
+      //Functions referenced only as literals (lambdas passed as values,
+      //literal tables after the code) belong to the function whose code
+      //holds the reference
+      for(size_t k=0; k < funcs.size(); k++){
+         for(uint64_t i=func_body[starts[k]]; i < starts[k]+funcs[k].m_len; i++){
+            uint64_t w = word(i);
+            if(w & 1) continue;
+            uint64_t t = w & ~0x7ul;
+            if(cell_to_start.count(t) && cell_to_start[t] != starts[k] && !func_parent.count(cell_to_start[t]))
+               func_parent[cell_to_start[t]] = starts[k];
+         }
+      }
+      //no cycles: drop any parent link that loops back
+      for(auto &pr : func_parent){
+         uint64_t f = pr.second; int n = 0;
+         while(func_parent.count(f) && n++ < 64){ if(f == pr.first) break; f = func_parent[f]; }
+         if(f == pr.first){ func_parent.erase(pr.first); break; }
+      }
+      if(args::get(names_file) != ""){
+         FILE *nf = fopen(args::get(names_file).c_str(), "r");
+         char line[1024];
+         while(nf && fgets(line, sizeof(line), nf)){
+            unsigned long idx; char nm[1000];
+            if(sscanf(line, "%lx %999s", &idx, nm) == 2)
+               func_names[idx] = nm;
+         }
+         if(nf) fclose(nf);
+      }
+   }
 
 #if 1
    printf("Funcs\n");
    uint64_t accum=0;
+   int failed=0;
    int nfuncs=args::get(max_funcs);
    for(auto it = funcs.begin(); it!=funcs.end(); it++){
       uint64_t tofst = ofst+accum*8;
-      dump_func(tofst,*it, args::get(func_name));
+      bool selected = true;
+      if(args::get(func_index) != ""){
+         uint64_t want = strtoull(args::get(func_index).c_str(), 0, 16);
+         selected = accum == want;
+         for(uint64_t f = accum; !selected && recursive && func_parent.count(f); ){
+            f = func_parent[f];
+            selected = f == want;
+         }
+      }
+      if(!selected){
+         accum += (*it).m_len;
+         continue;
+      }
+      //Decode each function in a child process: the decoder can corrupt its
+      //own state on code it doesn't understand, and this way that only costs
+      //the one function. (A single -f function runs in-process.)
+      fflush(stdout);
+      fflush(stderr);
+      bool in_process = args::get(func_name) != "" || (args::get(func_index) != "" && !recursive);
+      pid_t pid = in_process ? 0 : fork();
+      if(pid == 0){
+         name = 0;
+         int rc = 0;
+         try {
+            dump_func(tofst,*it, args::get(func_name));
+         } catch(const DecodeError &e) {
+            fflush(stdout);
+            fprintf(stderr, "skipped function at 0x%lx (%s): %s\n", (unsigned long)((tofst-arytab)/8),
+                    name ? name->m_atom.c_str() : "?", e.what());
+            rc = 2;
+         }
+         fflush(stdout);
+         fflush(stderr);
+         if(!in_process)
+            _exit(rc);
+      } else {
+         int status = 0;
+         waitpid(pid, &status, 0);
+         if(WIFSIGNALED(status)){
+            fprintf(stderr, "crashed on function at 0x%lx (signal %d)\n",
+                    (unsigned long)((tofst-arytab)/8), WTERMSIG(status));
+            failed++;
+         } else if(WEXITSTATUS(status) != 0)
+            failed++;
+      }
       accum += (*it).m_len;
       nfuncs--;
       if(!nfuncs)
         break;
    }
+   fprintf(stderr, "%lu functions, %d skipped\n", (unsigned long)funcs.size(), failed);
    exit(0);
 #endif
 
