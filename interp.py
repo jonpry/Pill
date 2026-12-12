@@ -59,9 +59,14 @@ def flatten(items):
 
 grammar = r"""
      block       = ws? stmts
-     procedure   = PROCEDURE ws? LPAR ws? identifier ws? LPAR ws? (identifier ws?)* string? ws? (OPTIONAL ws? LPAR ((identifier/NIL) ws? RPAR)*)? RPAR ws? stmts RPAR
+     procedure   = PROCEDURE ws? LPAR ws? identifier ws? LPAR ws? (identifier ws?)* string? ws? (param_spec/old_optional)? RPAR ws? stmts RPAR
+     old_optional= OPTIONAL ws? LPAR ((identifier/NIL) ws? RPAR)*
+     param_spec  = (param_kw ws? (param_item ws?)*)+
+     param_kw    = OPTIONAL / KEY / REST / AUX
+     param_item  = param_default / identifier
+     param_default = LPAR ws? (identifier/NIL) ws? (assign ws?)? RPAR
      identifier  = !((reserved ) (ws/RPAR/EQU/PLUS/MINUS/RBR/BANG/TILDA/LT/GT/DOT/LPAR)) ~r"(?:[a-zA-Z_]|\\.)(?:[a-zA-Z_0-9\?]|\\.)*"
-     reserved    = IF / ELSE / THEN / FOR / PROCEDURE / WHEN / LET / UNLESS / CASE / NIL / FOREACH / SETOF / EXISTS / TAU / RETURN / COND / WHILE / OPTIONAL / PROG / LAMBDA / LIST / SETOF
+     reserved    = IF / ELSE / THEN / FOR / PROCEDURE / WHEN / LET / UNLESS / CASE / NIL / FOREACH / SETOF / EXISTS / TAU / RETURN / COND / WHILE / OPTIONAL / KEY / REST / AUX / PROG / LAMBDA / LIST / SETOF
      list        = LPAR (listelem ws?)* RPAR
      assoc_list_elem  = identifier ws? listelem ws?
      assoc_list  = LPAR ws? NIL ws? (assoc_list_elem ws?)+ RPAR
@@ -139,7 +144,10 @@ grammar = r"""
      assign      = tuple (EQU assign)?
 
 
-     OPTIONAL    = "\\@optional" 
+     OPTIONAL    = "\\@optional" / "@optional"
+     KEY         = "\\@key" / "@key"
+     REST        = "\\@rest" / "@rest"
+     AUX         = "\\@aux" / "@aux"
      TAU = "t" ws?
      IF = "if"
      ELSE = "else"

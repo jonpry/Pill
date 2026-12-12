@@ -1113,9 +1113,24 @@ void dump_func(uint64_t ofst, Func func, string single_func){
    if(single_func != "" && name->m_atom != single_func)
       return;
    if(g_nameless){
+      //parameter list as SKILL: names (escaped as symbols), unescaped
+      //@optional/@key/@rest markers, and (name default) pairs
       for(auto &p : func_proto[func_index]){
          printf("CD: Arg %s\n", p.c_str());
-         name->m_list.push_back(new SList(0, p));
+         SList *a;
+         if(p == "@optional" || p == "@key" || p == "@rest" || p == "@aux"){
+            a = new SList(0, p);
+            a->m_escape = false;
+         } else if(p.size() > 2 && p[0] == '(' && p.back() == ')'){
+            string inner = p.substr(1, p.size()-2);
+            size_t sp = inner.find(' ');
+            vector<SList*> kv;
+            kv.push_back(new SList(0, inner.substr(0, sp)));
+            kv.push_back(new SList(0, sp == string::npos ? "nil" : inner.substr(sp+1)));
+            a = new SList(0, "", &kv);
+         } else
+            a = new SList(0, p);
+         name->m_list.push_back(a);
       }
    } else
    for(uint32_t i=0; i < func.m_args; i++){
