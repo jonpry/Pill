@@ -1791,6 +1791,42 @@ def _dbu():
     return 1.0 / _state['tech'].dbu if _state.get('tech') else grid()
 
 
+def _keyhole(poly):
+    """Points of a klayout polygon, its holes joined to the hull as OA does:
+    a slit from each hole's top-right vertex straight up to the hull."""
+    pts = [(q.x, q.y) for q in poly.each_point_hull()]
+    for h in range(poly.holes()):
+        hole = [(q.x, q.y) for q in poly.each_point_hole(h)]
+        px, py = max(hole)                     # rightmost, then topmost vertex
+        k = hole.index((px, py))
+        hole = hole[k:] + hole[:k]
+        best = None                            # nearest horizontal edge above
+        for i in range(len(pts)):
+            (ax, ay), (bx, by) = pts[i], pts[(i + 1) % len(pts)]
+            if ay == by and ay > py and min(ax, bx) <= px <= max(ax, bx):
+                if best is None or ay < best[1]:
+                    best = (i, ay)
+        if best is None:
+            continue
+        i, top = best
+        pts = pts[:i + 1] + [(px, top)] + hole + [(px, py), (px, top)] + pts[i + 1:]
+    out = []                                   # drop repeats and collinear points
+    for q in pts:
+        if out and out[-1] == q:
+            continue
+        out.append(q)
+    changed = True
+    while changed and len(out) > 3:
+        changed = False
+        for i in range(len(out)):
+            a, b, c = out[i - 1], out[i], out[(i + 1) % len(out)]
+            if (b[0] - a[0]) * (c[1] - b[1]) == (b[1] - a[1]) * (c[0] - b[0]):
+                del out[i]
+                changed = True
+                break
+    return out
+
+
 def _boolean(op):
     def f(obj, comp, resultLayer, filter=None, compFilter=None):
         a = _region(_fig_inputs(obj, filter))
@@ -1804,7 +1840,7 @@ def _boolean(op):
                 bb = poly.bbox()
                 g.add(Rect(layer, Box(bb.left * u, bb.bottom * u, bb.right * u, bb.top * u)))
             else:
-                g.add(Polygon(layer, [Point(pt.x * u, pt.y * u) for pt in poly.each_point_hull()]))
+                g.add(Polygon(layer, [Point(x * u, y * u) for x, y in _keyhole(poly)]))
         return g
     f.__name__ = {'and': 'FgAnd', 'not': 'FgNot', 'xor': 'FgXor'}[op]
     return f

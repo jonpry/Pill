@@ -248,6 +248,8 @@ def Hasattr(obj, name):
         return bag is not None and name in bag.data
     if isinstance(obj, SkillClass):
         return name in obj.data
+    if isinstance(obj, dict):               # a table: Has_key
+        return name in obj and obj[name] != 'unbound'
     return False
 
 

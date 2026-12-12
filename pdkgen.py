@@ -43,7 +43,7 @@ import pycell
 import runtime
 import skillpp
 from oadb.dm import DMData
-from oadb.layout import LayoutData, Rect, Text
+from oadb.layout import LayoutData, Polygon, Rect, Text
 
 
 def pcgencell_procedure(text):
@@ -71,6 +71,21 @@ def pcgencell_procedure(text):
                 return text[i:j + 1]
         j += 1
     raise ValueError('unbalanced pcGenCell procedure')
+
+
+def _ring(points):
+    """A polygon's points in a canonical order: closing duplicate dropped,
+    starting at the smallest vertex, in the direction that sorts first."""
+    pts = [tuple(p) for p in points]
+    if len(pts) > 1 and pts[0] == pts[-1]:
+        pts = pts[:-1]
+    if not pts:
+        return ()
+    forms = []
+    for seq in (pts, pts[::-1]):
+        i = seq.index(min(seq))
+        forms.append(tuple(seq[i:] + seq[:i]))
+    return min(forms)
 
 
 class Generator:
@@ -162,6 +177,8 @@ class Generator:
                 ref[('R', s.layer, s.purpose) + tuple(s.box)] += 1
             elif isinstance(s, Text):
                 ref[('T', s.layer, s.purpose) + tuple(s.origin) + (' '.join(s.text.split()),)] += 1
+            elif isinstance(s, Polygon):
+                ref[('P', s.layer, s.purpose, _ring(s.points))] += 1
             else:
                 ref[(type(s).__name__, s.layer, s.purpose, repr(s[2:]))] += 1
         got = Counter()
@@ -181,6 +198,8 @@ class Generator:
                 for l, b in c.shapes:
                     got[('R', self.tech.layer_by_name[l.name].number, self.tech.purpose_by_name.get(l.purpose, -99))
                         + tuple(round(v * u) for v in (b.left, b.bottom, b.right, b.top))] += 1
+            elif isinstance(c, pycell.Polygon):
+                got[('P', lnum, pnum, _ring([(round(q.x * u), round(q.y * u)) for q in c.points]))] += 1
             else:
                 got[(type(c).__name__, lnum, pnum)] += 1
         return ref, got
