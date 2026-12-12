@@ -31,7 +31,14 @@ import geom
 import uuid
 
 layout = db.Layout()
-layout.dbu = .001
+#database unit in microns (GDS grid); set_dbu() changes it, e.g. from a tech file
+DBU = .001
+layout.dbu = DBU
+
+def set_dbu(dbu):
+   global DBU
+   DBU = dbu
+   layout.dbu = dbu
 
 ######## These are implementations of Skill standard library functions
 def getsqg(*s):
@@ -255,7 +262,7 @@ def rodCreateRectBase(layer,width,length,origin=[0,0],elementsX=1,spaceX=0,termI
       subs = []
    if l1 >= 0:
       print("found layer")
-      r = db.DBox.new(origin[0],origin[1],origin[0]+width,origin[1]+length).to_itype(0.001)
+      r = db.DBox.new(origin[0],origin[1],origin[0]+width,origin[1]+length).to_itype(DBU)
       r = top.shapes(l1).insert(r)
    subs.append(r)
    return createObj(subs=subs,lpp=layer)
@@ -321,7 +328,7 @@ def rodCreateRect(layer,width=0,length=0,origin=[0,0],name="",elementsX=1,elemen
                 l1 = maplayer(subRect["layer"])
                 if l1 >= 0:
                    print("found layer")
-                   r = db.DBox.new(p[0],p[1],p[0]+swidth,p[1]+slength).to_itype(0.001)
+                   r = db.DBox.new(p[0],p[1],p[0]+swidth,p[1]+slength).to_itype(DBU)
                    r = top.shapes(l1).insert(r)
                    subs.append(r)
            
@@ -468,11 +475,11 @@ def createObj(dbox=None,subs=None,lpp=None):
          else:
             dbox = s.dbbox()
 
-   ibox = dbox.to_itype(0.001)
-   dbox = ibox.to_dtype(0.001)
+   ibox = dbox.to_itype(DBU)
+   dbox = ibox.to_dtype(DBU)
    origin = [dbox.p1.x,dbox.p1.y]
-   twidth = (ibox.p2.x-ibox.p1.x)*0.001
-   tlength = (ibox.p2.y-ibox.p1.y)*0.001
+   twidth = (ibox.p2.x-ibox.p1.x)*DBU
+   tlength = (ibox.p2.y-ibox.p1.y)*DBU
  
    if twidth > .09999999 and twidth < .1:
       print("%.20e %.20e %.20e %d %d %.20e %.20e" % (twidth, dbox.p2.x, dbox.p1.x, ibox.p2.x, ibox.p1.x, 105*.001, 5*.001))

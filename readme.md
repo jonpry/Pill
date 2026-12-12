@@ -74,3 +74,28 @@ A beta tool is available for extracting the contents of CDB format files. Curren
 6. Change interp.layout("cell_name") in entry.py to correct cell
 7. Run ./entry.py and the output will be generated into "foo.gds"
 
+
+## OpenAccess tech.db (work in progress)
+The `oadb` package is a start at reading OpenAccess 22.60 `tech.db` files, aiming to pull out layers, purposes and rules without a Virtuoso license. So far it decodes the table directory, the string table, the generic column-store table format, purposes, layers (numbers, material, mask numbers, abbreviations and other AppDefs, and derived layer operations with their operands and parameters), via definitions, and constraints (design rules) with their groups, parameters and values, including ranges, arrays and lookup tables.
+
+    python3 -m oadb pdk/tech.db              # table directory and version info
+    python3 -m oadb pdk/tech.db -s           # string table
+    python3 -m oadb pdk/tech.db -t 0x10e     # hex dump a table
+    python3 -m oadb pdk/tech.db -x tables/   # write each table to a file
+    python3 -m oadb pdk/tech.db -l           # layers, incl. derived layer definitions
+    python3 -m oadb pdk/tech.db -p           # purposes
+    python3 -m oadb pdk/tech.db -v           # via definitions
+    python3 -m oadb pdk/tech.db -c [GROUP]   # constraints by group
+    python3 -m oadb lib/cell/data.dm         # cell/view properties (data.dm)
+    python3 -m oadb lib/cell/data.dm --cdf   # the cell's CDF as SKILL text
+
+`data.dm` files (OA's library, cell and view property stores) are read by `oadb.DMData`. In a PDK the cell-level one holds the CDF (`cdfData`), with every parameter's default, choices and callback, plus cell properties like `pdk_version`. Previously that came from `dbOpenBag(...)~>prop~>??` in Virtuoso.
+
+If an OpenAccess install with Tcl bindings is available (Synopsys PyCell Studio ships one), `oadb/oracle` dumps the same data through the real OA API and checks oadb against it:
+
+    oadb/oracle/run.sh pdk/tech.db /tmp/oracle
+    python3 -m oadb.oracle.compare pdk/tech.db /tmp/oracle
+    oadb/oracle/run_dm.sh lib/cell - /tmp/dm.txt        # or a view name instead of -
+    python3 -m oadb.oracle.compare --dm lib/cell/data.dm /tmp/dm.txt
+
+To answer a PCell's tech file queries from a tech.db, set `tech_db = "pdk/tech.db"` in entry.py (or call `interp.load_tech(path)` after `interp.init()`). This installs `techGetTechFile`, `techGetLayerNum`/`Name`/`Abbrev`, `techGetPurposeNum`/`Name`, `techGetSpacingRule`, `techGetOrderedSpacingRule`, `techGetMfgGridResolution` and `techGetParam` (see `oadb/skill.py` for how rules are looked up). Distances come back in user units. `techParams` are not decoded yet, so `techGetParam` only knows the tech properties such as `cadGrid`.

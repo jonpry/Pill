@@ -1605,6 +1605,15 @@ def getprops(cell):
 def init(layermap):
    runtime.run(layermap,skill,run,layout,getprops)
 
+def load_tech(path):
+   """Install tech file functions (techGetSpacingRule, techGetLayerNum, ...)
+   backed by an OpenAccess tech.db. Call after init(), which installs stubs."""
+   from oadb import skill as techskill
+   tf = techskill.register(skill.procedures, path)
+   #use the tech file's database unit as the layout grid
+   runtime.set_dbu(1.0 / tf.dbu)
+   return tf
+
 def cload(code,version):
    compiled = code.split(".")[0] + ".ilc"
    h = hashlib.md5(open(code).read().encode('UTF-8')).hexdigest()

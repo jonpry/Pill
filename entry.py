@@ -9,6 +9,8 @@ import os
 library = "mytech"
 #layermap_file = "mytech.layermap"
 layermap_file = "s8rf2_dv.layermap"
+#OpenAccess tech.db to answer techGet* calls from (None: built-in stubs)
+tech_db = None
 
 
 
@@ -263,6 +265,8 @@ iversion = 17
 
 #Load props and layermap
 interp.init(layermap_file)
+if tech_db:
+  interp.load_tech(tech_db)
 #load the code objects
 for c in codes:
   interp.cload(c,iversion)

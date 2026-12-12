@@ -27,6 +27,12 @@ print(opcode)
 
 globals().update(opcode) # opcodes are now importable at will
 
+# Opcodes removed in Python 3.8 (loops and try blocks no longer use them).
+# The code generator never emits them, but the assembler still names them in
+# comparisons, so give them values no real opcode has.
+for _name in ('SETUP_LOOP', 'BREAK_LOOP', 'CONTINUE_LOOP', 'SETUP_EXCEPT'):
+    globals().setdefault(_name, -1)
+
 # Flags from code.h
 CO_OPTIMIZED              = 0x0001      # use LOAD/STORE_FAST instead of _NAME
 CO_NEWLOCALS              = 0x0002      # only cleared for module/exec code
