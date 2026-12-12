@@ -1771,6 +1771,11 @@ int main(int argc, char** argv){
       printf("SKILL++ nameless functions: %s (%d of %lu)\n", g_nameless ? "yes" : "no", lead_eq, funcs.size());
       for(size_t k=0; k < funcs.size(); k++){
          uint64_t s0 = starts[k] + (g_nameless ? 0 : 1);
+         //some contexts put a stray word (the previous function's last
+         //literal) before a method's name word: the name is then word 1
+         if(!g_nameless && s0 < starts[k] + funcs[k].m_len &&
+            sym_str(word(s0)).rfind("/* (", 0) == 0 && sym_str(word(s0 - 1)).rfind("/* (", 0) != 0)
+            s0++;
          uint32_t n = funcs[k].m_args;
          uint64_t end = starts[k] + funcs[k].m_len;
          vector<string> a, proto;

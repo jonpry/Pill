@@ -43,7 +43,7 @@ import pycell
 import runtime
 import skillpp
 from oadb.dm import DMData
-from oadb.layout import LayoutData, Polygon, Rect, Text
+from oadb.layout import LayoutData, Path, Polygon, Rect, Text
 
 
 def pcgencell_procedure(text):
@@ -256,6 +256,9 @@ class Generator:
             for c in pycell._state['comps']:
                 if c.name and c.name not in named:
                     named[c.name] = leaf_shapes(c)
+                    if isinstance(c, pycell.Instance):    # "inst/comp" paths, any depth
+                        for sub in c._geom.named:
+                            named.setdefault('%s/%s' % (c.name, sub), c.named(sub))
             return pycell.MasterGeom(shapes, named)
         finally:
             pycell._state.clear()
@@ -330,12 +333,15 @@ class Generator:
                 ref[('R', s.layer, s.purpose) + tuple(s.box)] += 1
             elif isinstance(s, Text):
                 ref[('T', s.layer, s.purpose) + tuple(s.origin) + (' '.join(s.text.split()),)] += 1
+            elif isinstance(s, Path):
+                ref[('Path', s.layer, s.purpose, s.width, tuple(tuple(p) for p in s.points),
+                     s.style, s.begin_ext, s.end_ext)] += 1
             elif isinstance(s, Polygon):
                 ref[('P', s.layer, s.purpose, _ring(s.points))] += 1
             else:
                 ref[(type(s).__name__, s.layer, s.purpose, repr(s[2:]))] += 1
         for inst in layout.insts():
-            ref[('I', inst.cell, inst.x, inst.y, inst.orient, _pkey(inst.overrides))] += 1
+            ref[('I', inst.cell, inst.x, inst.y, inst.orient, _pkey(inst.overrides), inst.array)] += 1
         got = Counter()
         for c in pycell._leaves():
             if c.layer is None and not isinstance(c, pycell.Instance):
@@ -360,7 +366,15 @@ class Generator:
                 defaults = dict(_pkey(self.master_defaults(cellname)))
                 set_ = {k: v for k, v in _pkey(c.params)
                         if k in c.explicit or k not in defaults or defaults[k] != v}
-                got[('I', cellname, round(x * u), round(y * u), c.orient(), tuple(sorted(set_.items())))] += 1
+                array = None if c.array is None else \
+                    (c.array[0], c.array[1], round(c.array[2] * u), round(c.array[3] * u))
+                got[('I', cellname, round(x * u), round(y * u), c.orient(), tuple(sorted(set_.items())),
+                     array)] += 1
+            elif isinstance(c, pycell.Path):
+                got[('Path', lnum, pnum, round(c.width * u),
+                     tuple((round(q.x * u), round(q.y * u)) for q in c.points),
+                     getattr(c, 'style', 'truncate'), round(getattr(c, 'begin_ext', 0) * u),
+                     round(getattr(c, 'end_ext', 0) * u))] += 1
             elif isinstance(c, pycell.Polygon):
                 got[('P', lnum, pnum, _ring([(round(q.x * u), round(q.y * u)) for q in c.points]))] += 1
             else:

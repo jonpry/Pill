@@ -53,7 +53,7 @@ PARAM_TABLE = 0x10f      # a supermaster's PCell parameters (classes 0x30 + oaPa
 # double, boolean (packed bits); others not seen
 PARAM_VALUES = {0: 0x304, 2: 0x305, 3: 0x30a, 4: 0x307, 5: 0x308}
 
-Inst = namedtuple('Inst', 'lib cell view x y orient params overrides')
+Inst = namedtuple('Inst', 'lib cell view x y orient params overrides array')
 Rect = namedtuple('Rect', 'layer purpose box')               # box: (l, b, r, t) in DBU
 Text = namedtuple('Text', 'layer purpose text origin box')    # origin: (x, y) in DBU
 Polygon = namedtuple('Polygon', 'layer purpose points')       # [(x, y)] in DBU
@@ -248,7 +248,8 @@ class LayoutData(OADatabase):
         """Instances: [Inst(lib, cell, view, x, y, orient, params, overrides)],
         origin in database units, orient an OA orientation name, params the
         master's full parameter set ({} for a plain master), overrides the
-        ones set on the instance."""
+        ones set on the instance, array (rows, cols, dx, dy in DBU) for an
+        array instance, else None."""
         t = self.by_id.get(INST_TABLE)
         if t is None or not t.present:
             return []
@@ -259,6 +260,13 @@ class LayoutData(OADatabase):
         xy = t.raw(0x301, 'i')
         h = self._master_headers()
         names, supers = h.array(0x403), h.array(0x404)
+        #array instances: nested table 0x40c (rows+1, cols+1, x and y pitch
+        #in DBU), indexed 1-based by the instance's column 0x104
+        arrays = None
+        if 0x40c in t.cols and t.is_nested(0x40c):
+            a = t.nested(0x40c)
+            arrays = (a.array(0x302), a.array(0x303), a.raw(0x300, 'i'), a.raw(0x301, 'i'))
+            aidx = t.array(0x104)
         out = []
         for i in range(n):
             if cls[i] & 0x8000:
@@ -268,8 +276,12 @@ class LayoutData(OADatabase):
             lib, cell, view = self.string(ref).split('.')
             params = self._params(lambda c, o, row=row: c & 0xb0 == 0x10 and o == row + 1)
             overrides = self._params(lambda c, o, row=row: c & 0xf0 == 0x50 and o == row + 1)
+            array = None
+            if arrays and aidx[i]:
+                k = aidx[i] - 1
+                array = (arrays[0][k] - 1, arrays[1][k] - 1, arrays[2][k], arrays[3][k])
             out.append(Inst(lib, cell, view, xy[2 * i], xy[2 * i + 1],
-                            ORIENTS[(cls[i] >> 4) & 7], params, overrides))
+                            ORIENTS[(cls[i] >> 4) & 7], params, overrides, array))
         return out
 
     def lpps(self):

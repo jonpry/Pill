@@ -238,7 +238,7 @@ class Visitor(NodeVisitor):
            setattr(self, "visit_" + k, types.MethodType(lambda self, node, children, v=v: self.compexpr(node,children,v), self))
       
         binary = { "bandexpr" : [Code.BINARY_AND],      "plusexpr" : [Code.BINARY_ADD], "diffexpr" : [Code.BINARY_SUBTRACT],
-                   "borexpr"  : [Code.BINARY_OR],       "bxorexpr" : [Code.BINARY_XOR],  "divexpr" : [Code.BINARY_DIVIDE], 
+                   "borexpr"  : [Code.BINARY_OR],       "bxorexpr" : [Code.BINARY_XOR],  "divexpr" : [lambda c: (c.LOAD_GLOBAL('_sdiv'), c.ROT_THREE(), c.CALL_FUNCTION(2))], 
                    "mulexpr"  : [Code.BINARY_MULTIPLY],  "expexpr" : [Code.BINARY_POWER], "rsexpr" : [Code.BINARY_RSHIFT],
                    "lsexpr"   : [Code.BINARY_LSHIFT],
                    "bnorexpr" : [Code.BINARY_OR, Code.UNARY_INVERT],
@@ -1845,6 +1845,13 @@ def _truth(x):
       return x['value']
    return True
 
+def _sdiv(a, b):
+   """SKILL a / b: integers divide to an integer (truncated toward zero)."""
+   if type(a) is int and type(b) is int:
+      q = abs(a) // abs(b)
+      return q if (a >= 0) == (b >= 0) else -q
+   return a / b
+
 def _seq(x):
    return () if x is None else x
 
@@ -1867,7 +1874,7 @@ class CompileError(Exception):
    pass
 
 # bump when code generation changes: .ilc caches of another version are rebuilt
-COMPILER_VERSION = 9   # 6: ~> assigns; 7: loops over nil, forall; 8: cond values; 9: setof
+COMPILER_VERSION = 10  # 6: ~> assigns; 7: loops over nil, forall; 8: cond values; 9: setof; 10: integer /
 
 def missing(name):
    """A placeholder for a function defined nowhere: raises when called."""

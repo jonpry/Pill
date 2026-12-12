@@ -1540,6 +1540,36 @@ def make_iPoint(x=0, y=0):
     return Point(snap(x), snap(y))
 
 
+def Compress(pts, isClosed=True):
+    """The point list without repeated and collinear points (in place, as
+    dbCompressPointArray); closed by default."""
+    def xy(p):
+        return (p.x, p.y) if isinstance(p, Point) else (p[0], p[1])
+    out = []
+    for p in pts or []:
+        if out and abs(xy(out[-1])[0] - xy(p)[0]) < 1e-9 and abs(xy(out[-1])[1] - xy(p)[1]) < 1e-9:
+            continue
+        out.append(p)
+    if isClosed and len(out) > 1 and xy(out[0]) == xy(out[-1]):
+        out.pop()
+    changed = True
+    while changed and len(out) > 2:
+        changed = False
+        n = len(out)
+        for i in range(n if isClosed else n - 1):
+            if not isClosed and i == 0:
+                continue
+            (ax, ay), (bx, by), (cx, cy) = xy(out[i - 1]), xy(out[i]), xy(out[(i + 1) % n])
+            if abs((bx - ax) * (cy - by) - (by - ay) * (cx - bx)) < 1e-12:
+                del out[i]
+                changed = True
+                break
+    if isinstance(pts, list):
+        pts[:] = out
+        return pts
+    return out
+
+
 def make_PointList(*pts):
     return list(pts[0]) if len(pts) == 1 and isinstance(pts[0], (list, tuple)) else list(pts)
 
@@ -1585,6 +1615,7 @@ class Instance(Comp):
         super().__init__()
         self.master, self.name = master, name
         self.params = dict(params or {})
+        self.array = None                   # (rows, cols, dx, dy) for an array instance
         self.explicit = set()               # set with SetParams
         self.xf = (1, 0, 0, 1, 0, 0)        # a b c d e f: x' = a x + b y + e, y' = c x + d y + f
         self.orientation = 'R0'
@@ -1637,6 +1668,7 @@ class Instance(Comp):
         c.master, c.name, c.orientation = self.master, self.name, self.orientation
         c.params, c.xf, c._geom = dict(self.params), self.xf, self._geom
         c.explicit = set(self.explicit)
+        c.array = self.array
         c.shapes = [(l, b.copy()) for l, b in self.shapes]
         return c
 
@@ -1670,11 +1702,10 @@ def FindCompRef(pcell, path, compRef=None):
     inst = FindComp(pcell, parts[0])
     if len(parts) == 1:
         return inst
-    if len(parts) > 2:
-        raise NotImplementedError('FindCompRef deeper than one instance: %s' % path)
-    if not isinstance(inst, Instance) or inst.named(parts[-1]) is None:
+    rest = '/'.join(parts[1:])           # masters name their instances' components by path
+    if not isinstance(inst, Instance) or inst.named(rest) is None:
         return None
-    return CompRef(inst, parts[-1])
+    return CompRef(inst, rest)
 
 
 def oa_master_loader(libdir, tech):
@@ -1706,6 +1737,23 @@ def oa_master_loader(libdir, tech):
             shapes.append((layer, Box(l * u, b * u, r * u, t * u)))
         return shapes
     return load
+
+
+def make_InstanceArray(dloName, dX=0, dY=0, numRows=1, numCols=1, params=None, nodeSpec=None,
+                       name=None, trans=None, **kw):
+    """An array instance: numRows x numCols copies of the master, dX apart in
+    x (columns) and dY in y (rows)."""
+    inst = Instance(dloName, name, dict(params) if params else None)
+    inst.array = (int(numRows), int(numCols), float(dX), float(dY))
+    one = inst.shapes
+    inst.shapes = []
+    for r in range(int(numRows)):
+        for c in range(int(numCols)):
+            for l, b in one:
+                b = b.copy()
+                b.move(c * float(dX), r * float(dY))
+                inst.shapes.append((l, b))
+    return inst
 
 
 def make_Instance(master, name=None, *rest, params=None, **kw):
@@ -2117,7 +2165,7 @@ FUNCTIONS = [inScheme, importSkillVar, SetActiveCellView, ClearActiveCellView,
              Abs, Max, Min, Not, FloorDiv, Sorted, Sort, lowerCase, upperCase, reverse,
              remove, copy, eq, neq, cmp, classp, slotValue, setSlotValue, IsInstance,
              CenterCenter, CenterLeft, CenterRight, Fix, Rotate180, Rotate270, GetArea,
-             IsOnGrid, SnapTowards, make_iPoint, make_PointList, make_Instance, FindCompRef, SetParams, Flatten,
+             IsOnGrid, SnapTowards, make_iPoint, make_PointList, Compress, make_Instance, make_InstanceArray, FindCompRef, SetParams, Flatten,
              ConvertEnvobj2Table, Lock, Unlock, AlignLeftToCoord, AlignRightToCoord,
              AlignBottomToCoord, AlignTopToCoord, SetX, SetY, SetCoord, Partition, Group,
              Itemgetter, MakeTableFromArray, Set, Get, ShapeFilter, GetPoints,
@@ -2231,7 +2279,15 @@ def _apcgen_setup_grid(self, *args, **kw):
     return DefineGrid('iCoord', GetGridResolution(_state.get('tech')))
 
 
+def _self(self, *args, **kw):
+    return self
+
+
 RUNTIME_METHODS = {('ApcInitClassData', 'pcObj'): _true,
+                   # a GroupingObject is set up when made; the runtime's
+                   # initializers only add the grouping bookkeeping
+                   ('initializeInstance', 'CompoundComponent'): _self,
+                   ('initializeInstance', 'Grouping'): _self,
                    ('setupGrid', 'apcGen'): _apcgen_setup_grid,
                    ('initializeInstance', 'apcGen'): _apcgen_init}
 
