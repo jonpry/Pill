@@ -1188,6 +1188,9 @@ void dump_func(uint64_t ofst, Func func, string single_func){
 #endif
    for(auto it=pruned.begin(); it!=pruned.end(); it++)
       proc->m_list.push_back(*it);
+   //functions with no code (e.g. generic function stubs) still need a body
+   if(proc->m_list.size() == 1)
+      proc->m_list.push_back(new SList(0,"nil"));
 
    printf("\nCD: **********Pre transform********\n");
    print_reset(0);
@@ -1239,7 +1242,8 @@ void dump_func(uint64_t ofst, Func func, string single_func){
    rename("postdecrement","--",proc);
 
    mov_inside_front("minus",proc);
-   rename("minus","-",proc,[](SList*t) {t->m_forceparen=true;});
+   rename("minus","-",proc);   //the enclosing group prints the parens
+   rename("return","return",proc,[](SList*t) {t->m_forceparen=true;});   //return() even without a value
 
    callablefix(proc);
 

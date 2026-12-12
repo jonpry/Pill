@@ -81,7 +81,7 @@ grammar = r"""
      while       = WHILE LPAR ws? assign ws? stmts RPAR
      when        = WHEN LPAR ws? assign ws? stmts RPAR
      unless      = UNLESS LPAR ws? assign ws? stmts RPAR
-     case        = CASE LPAR identifier ws? case_list RPAR
+     case        = CASE LPAR ws? assign ws? case_list RPAR
      exists      = EXISTS LPAR identifier ws? ororexpr ws? assign RPAR
      setof       = SETOF LPAR identifier ws? ororexpr ws? assign RPAR
      foreach     = FOREACH LPAR identifier ws? assign ws? stmts RPAR
@@ -990,24 +990,34 @@ class Visitor(NodeVisitor):
 
     def visit_case_list(self,node,children):
       #LPAR (list / assign) ws? stmts ws? RPAR case_list?
+      #a key of t is the default clause
+      key = 'DEFAULT' if node.children[1].text.strip() == 't' else children[1][0]
       if not children[6]:
-         return ([children[1][0]],[children[3]])
+         return ([key],[children[3]])
       v,s = children[6][0]
-      v = v + [children[1][0]]
+      v = v + [key]
       s = s + [children[3]]
       return (v,s)
 
     def visit_case(self,node,children):
-      #CASE LPAR identifier ws? case_list RPAR
+      #CASE LPAR ws? assign ws? case_list RPAR
       def gen_case(ref=False,node=node,children=children):
-         v = children[2]()[1]
-         self.c.LOAD_FAST("#vars")
-         self.c.LOAD_CONST(v)
-         self.c.BINARY_SUBSCR()
-         
-         v,s = children[4]
+         #the selector can be any expression (e.g. self->x), not only a variable
+         children[3]()
+
+         v,s = children[5]
+         #case_list collects clauses last-first; test them in source order
+         v, s = v[::-1], s[::-1]
          dones = []
          for i in range(len(v)):
+            if v[i] == 'DEFAULT':
+               #input -> result of the clause body
+               self.c.LOAD_CONST(None)
+               s[i]()
+               self.c.ROT_TWO()
+               self.c.POP_TOP()
+               dones.append(self.c.JUMP_FORWARD())
+               break
             self.c.DUP_TOP()
             #input,input
             v[i]()
@@ -1054,6 +1064,10 @@ class Visitor(NodeVisitor):
             self.c.POP_TOP()
             norun2()
 
+         if 'DEFAULT' not in v:
+            #no clause matched: the value is nil, not the selector
+            self.c.POP_TOP()
+            self.c.LOAD_CONST(None)
          for d in dones:
             d()
       return gen_case

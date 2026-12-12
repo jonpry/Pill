@@ -39,13 +39,32 @@ void findAndReplaceAll(std::string & data, std::string toSearch, std::string rep
 }
 
 string escape(string s){
-   if(s.size() && s[0] == '"'){
-      findAndReplaceAll(s,"\n","\\n");
-      findAndReplaceAll(s,"\t","\\t");
-   }else{
-      if(s.size() > 0 && (isalpha(s.c_str()[0]) || s.c_str()[0] == '@')){ //TODO: determine if atom is symbol or operator
-         findAndReplaceAll(s,"-","\\-");
-         findAndReplaceAll(s,"@","\\@");
+   if(s.size() >= 2 && s[0] == '"' && s.back() == '"'){
+      //string literal: escape the contents between the quotes
+      string in = s.substr(1, s.size()-2);
+      findAndReplaceAll(in,"\\","\\\\");
+      findAndReplaceAll(in,"\"","\\\"");
+      findAndReplaceAll(in,"\n","\\n");
+      findAndReplaceAll(in,"\t","\\t");
+      s = "\"" + in + "\"";
+   }else if(s.size()){
+      //Symbols: escape every character SKILL doesn't allow unescaped in a
+      //name (*slotUnbound*, @self, a-b). Operators have no letters; numbers,
+      //quoted forms and call text are left alone.
+      char c0 = s[0];
+      bool has_alpha = false;
+      for(char ch : s) if(isalpha((unsigned char)ch)) has_alpha = true;
+      bool numeric = isdigit((unsigned char)c0) || ((c0 == '-' || c0 == '.' || c0 == '+') && s.size() > 1 && isdigit((unsigned char)s[1]));
+      bool skip = !has_alpha || numeric || c0 == '\'' || c0 == '\\' || s.find('(') != string::npos
+                  || s.find(' ') != string::npos || c0 == '?';
+      if(!skip){
+         string out;
+         for(char ch : s){
+            if(!(isalnum((unsigned char)ch) || ch == '_' || ch == '?'))
+               out += '\\';
+            out += ch;
+         }
+         s = out;
       }
    }
    return s;
