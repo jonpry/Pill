@@ -80,9 +80,9 @@ def _name(x):
 
 
 def class_of(x):
-    if isinstance(x, SkillObject):
-        return x._cls
-    return None
+    """The SKILL++ class of an instance (SkillObject, or a runtime object
+    implemented in Python that carries _cls)."""
+    return getattr(x, '_cls', None) if not isinstance(x, SkillClass) else None
 
 
 def _eqv_keys(x):
@@ -182,12 +182,16 @@ def className(c):
 
 
 native = {}             # class name -> constructor, for classes implemented in Python
+native_bases = {}       # runtime base class name -> factory(cls) for SKILL++ subclasses of it
 
 
 def allocateInstance(cls):
     if not isinstance(cls, SkillClass) and _name(cls) in native:
         return native[_name(cls)]()
     c = cls if isinstance(cls, SkillClass) else classes[_name(cls)]
+    for base in c.cpl:
+        if base in native_bases:
+            return native_bases[base](c)
     return SkillObject(c)
 
 
@@ -216,13 +220,16 @@ def isCallable(name):
     return _name(name) in _procs and _procs[_name(name)] is not None
 
 
-def apply(fn, args):
+def apply(fn, *args):
+    """apply(fn [arg ...] list): leading arguments, then the list's elements."""
     f = _procs[fn] if isinstance(fn, str) else fn
-    return f(*(args or []))
+    if not args:
+        return f()
+    return f(*args[:-1], *(args[-1] or []))
 
 
 def Hasattr(obj, name):
-    if isinstance(obj, SkillObject):
+    if hasattr(obj, '_slots'):
         return name in obj._slots and obj._slots[name] is not None
     if isinstance(obj, SkillClass):
         return name in obj.data
@@ -238,7 +245,31 @@ def Getattr(obj, name):
     return obj[name]
 
 
-FUNCTIONS = [callNextMethod, nextMethodp, findClass, classOf, className, allocateInstance,
+_vars = None            # skill.variables, set by install()
+
+
+class Environment(dict):
+    """theEnvironment(): a frame's variables as an object (env->? lists the
+    names, env->name gives a value)."""
+    def __getitem__(self, key):
+        if key == '?':
+            return list(self.keys())
+        return dict.get(self, key)
+
+
+def theEnvironment(names=None):
+    """The variables of the current frame. The decompiler names them, as
+    Pill has no environment objects: theEnvironment('(a b ...))."""
+    env = Environment()
+    for n in names or []:
+        for k in (n, n.replace('\\', '')):
+            if _vars is not None and k in _vars:
+                env[n.replace('\\', '')] = _vars[k]
+                break
+    return env
+
+
+FUNCTIONS = [theEnvironment, callNextMethod, nextMethodp, findClass, classOf, className, allocateInstance,
              makeInstance, callAs, isCallable, apply, Hasattr, Setattr, Getattr]
 
 
@@ -302,8 +333,9 @@ def load_heap_dump(path, read_datum, names_by_addr=None):
 def install(procedures, variables=None):
     """Install the SKILL++ functions and a dispatcher for every generic;
     class objects become global variables named after their class."""
-    global _procs
+    global _procs, _vars
     _procs = procedures
+    _vars = variables
     if variables is not None:
         for name, c in classes.items():
             variables.setdefault(name, c)

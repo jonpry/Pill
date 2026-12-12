@@ -80,6 +80,10 @@ string var_name(uint32_t depth, uint32_t idx){
    return "var_" + to_string(depth) + "_" + to_string(idx);
 }
 
+//prefix for anonymous functions' labels, so labels from several contexts
+//loaded together don't collide (-p)
+string g_lambda_prefix;
+
 string func_label(uint64_t start, int depth=0){
    auto it = func_names.find(start);
    if(it != func_names.end())
@@ -87,7 +91,7 @@ string func_label(uint64_t start, int depth=0){
    auto p = func_parent.find(start);
    if(p != func_parent.end() && depth < 32)
       return func_label(p->second, depth+1) + "__lambda_" + to_hex(start);
-   return "lambda_" + to_hex(start);
+   return g_lambda_prefix + "lambda_" + to_hex(start);
 }
 
 const char *codeNames[] = {"Inline Literal", "FuncCall", "KCompile", "SCompile",  
@@ -214,6 +218,21 @@ void unquote_prop_names(SList *l, int depth=0){
    for(auto c : l->m_list) unquote_prop_names(c, depth+1);
 }
 
+//a closure used as a value (e.g. mapcar's function) prints as its quoted
+//name: every closure is a named procedure
+void quote_function_values(SList *l, int depth=0){
+   if(!l || depth > 400) return;
+   for(auto c : l->m_list){
+      if(!c) continue;
+      const string &a = c->m_atom;
+      if(!c->m_list.size() && a.rfind("function(",0) == 0 && a.back() == ')'){
+         c->m_atom = "'" + a.substr(9, a.size()-10);
+         c->m_escape = false;
+      }
+      quote_function_values(c, depth+1);
+   }
+}
+
 //a negative number argument prints as (-1): f(a -1) reads as two arguments
 //in SKILL but Pill's grammar reads a subtraction
 void paren_negative_literals(SList *l, int depth=0){
@@ -311,7 +330,7 @@ string quoted_text(uint64_t w, int depth){
    uint64_t a = w & ~0x7ul;
    if(pgmap.find(PAGE(a)) == pgmap.end()){
       if((w & 1) && (w >> 40) == 0)
-         return to_string(((int64_t)w) >> 1);     //fixnum immediate
+         return to_string(((int64_t)w) >> 2);     //fixnum in the heap: 4n+1
       return "#<core>";
    }
    if(typmap[PAGE(a)] != LIST_TYPE){
@@ -458,6 +477,33 @@ SList* printins(uint64_t *pofst, vector<SList*> &stack,bool force_sym=false, int
     printf("%s\n", codeNames[code>>1]);
 
     type = codeTypes[code>>1];
+
+    if(g_nameless && string(codeNames[code>>1]) == "Environment"){
+        //SKILL++ theEnvironment(): the current lexical frame. Printed with
+        //its variable names, theEnvironment('(a b ...)), so an interpreter
+        //without environment objects can collect them
+        //the environment is the whole lexical chain: this frame's
+        //variables, then each enclosing function's (innermost first)
+        string names;
+        set<string> seen_names;
+        uint64_t f = cur_func;
+        for(int depth = 0; depth < 64; depth++){
+           for(auto &n : func_args[f])
+              if(seen_names.insert(n).second)
+                 names += (names.size() ? " " : "") + escape(n);
+           auto it = func_parent.find(f);
+           if(it == func_parent.end()) break;
+           f = it->second;
+        }
+        SList *q = new SList(*pofst, "'(" + names + ")");
+        q->m_escape = false;
+        vector<SList*> a{q};
+        ret = new SList(*pofst, "theEnvironment", &a);
+        ret->m_funccall = true;
+        if(do_push)
+           stack.push_back(ret);
+        goto done;
+    }
 
     if(g_nameless && code == 0x29){
         //SKILL++ defaults prologue: "if this parameter is unbound" (pops
@@ -1031,6 +1077,7 @@ SList* printins(uint64_t *pofst, vector<SList*> &stack,bool force_sym=false, int
            if(fname.rfind("function(",0) == 0 && fname.back() == ')')
               fname = fname.substr(9, fname.size()-10);
            ret=new SList(*pofst,fname,&args);
+           ret->m_funccall = true;
         }
         ret->m_funccall=true;
 
@@ -1337,7 +1384,7 @@ void dump_func(uint64_t ofst, Func func, string single_func){
          continue;
       if(consumed.find((*it)->m_ofst) != consumed.end())
          continue;
-      if(!(*it)->m_list.size() && (*it)->m_atom != "return" && (*it)->m_atom.rfind("'",0) != 0 &&
+      if(!(*it)->m_list.size() && !(*it)->m_funccall && (*it)->m_atom != "return" && (*it)->m_atom.rfind("'",0) != 0 &&
          !(*it == last_expr && pruned.size() && (*it)->m_atom.size() && (*it)->m_atom[0] != '@'))
          continue;
 
@@ -1361,6 +1408,7 @@ void dump_func(uint64_t ofst, Func func, string single_func){
 
    unquote_prop_names(proc);
    paren_negative_literals(proc);
+   quote_function_values(proc);
    rename("notp","!",proc);
    rename("addp","+",proc);
    rename("subp","-",proc);
@@ -1447,7 +1495,7 @@ void dump_func(uint64_t ofst, Func func, string single_func){
    //condfix(proc);
    staticfactor(proc);
    postfactor(proc);
-   //elsefix(proc);
+   elsefix(proc);     //what an if spans after its then branch runs when the condition fails
 
    printf("\nCD: **********Post transform********\nCD: ");
 
@@ -1478,6 +1526,7 @@ int main(int argc, char** argv){
    args::HelpFlag help(parser, "HELP", "Show this help menu.", {'h', "help"});
    args::ValueFlag<int> max_funcs(parser, "MAX", "Maximum number of functions to process.", {'m',"max-funcs"},-1);
    args::ValueFlag<string> func_name(parser, "FUNC", "Process single function with name.", {'f',"func"},"");
+   args::ValueFlag<string> lambda_prefix(parser, "PREFIX", "Prefix for anonymous function labels (lambda_...), to keep several contexts apart.", {'p',"prefix"},"");
    args::ValueFlag<string> names_file(parser, "NAMES", "File of 'index name' lines (hex code word index) naming functions, e.g. SKILL++ methods.", {'n',"names"},"");
    args::Flag recursive(parser, "recursive", "With --index: also process every closure nested in that function.", {'r',"recursive"});
    args::ValueFlag<string> func_index(parser, "INDEX", "Process only the function whose code starts at this word index (hex, as in @0x... in the dump).", {'i',"index"},"");
@@ -1782,6 +1831,7 @@ int main(int argc, char** argv){
          while(func_parent.count(f) && n++ < 64){ if(f == pr.first) break; f = func_parent[f]; }
          if(f == pr.first){ func_parent.erase(pr.first); break; }
       }
+      g_lambda_prefix = args::get(lambda_prefix);
       if(args::get(names_file) != ""){
          FILE *nf = fopen(args::get(names_file).c_str(), "r");
          char line[1024];

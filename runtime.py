@@ -98,12 +98,15 @@ def numberp(s):
    return fixp(s) or isinstance(s,float)
 
 def boundp(e):
-   return e.expr in skill.variables
+   #boundp('name): whether the variable has a value (nil counts)
+   name = e if isinstance(e, str) else e.expr
+   return name in skill.variables and skill.variables[name] != 'unbound'
 
 def greaterp(a,b):
    return a > b
 
-def makeTable(name,default=None):
+def makeTable(name,default='unbound'):
+   #without a default, a missing key gives the symbol unbound
    return tools.SkillTable(name,default)
 
 def mod(a,b):
@@ -929,8 +932,44 @@ def mmin(*l):
    print(*l)    
    return min(*l)
 
-def mapcar(l, v):
-   assert(False)
+class SkillError(Exception):
+   pass
+
+def error(fmt=None, *args):
+   #SKILL error(): signal an error with a formatted message
+   msg = (fmt % args) if args else str(fmt)
+   raise SkillError(msg)
+
+def member(x, l):
+   #the tail of l starting at the first element equal to x, or nil
+   l = list(l or [])
+   for i, e in enumerate(l):
+      if e == x:
+         return l[i:]
+   return None
+
+def _fn(f):
+   #a function value: a procedure name (symbol) or something callable
+   return skill.procedures[f] if isinstance(f, str) else f
+
+def mapcar(f, *lists):
+   return [_fn(f)(*a) for a in zip(*[l or [] for l in lists])]
+
+def mapc(f, *lists):
+   for a in zip(*[l or [] for l in lists]):
+      _fn(f)(*a)
+   return lists[0] if lists else None
+
+def funcall(f, *args):
+   return _fn(f)(*args)
+
+def sort(l, f=None):
+   import functools
+   l = list(l or [])
+   if f is None:
+      return sorted(l)
+   g = _fn(f)
+   return sorted(l, key=functools.cmp_to_key(lambda a, b: -1 if g(a, b) else (1 if g(b, a) else 0)))
 
 def nth(i,l): #TODO: not sure about this
    if isinstance(l,Lazy):
@@ -967,10 +1006,14 @@ def length(l):
  
 #TODO: one of these is wrong
 def append(a,b):
-   if not a:
-      a = []
-   a.append(b)
-   return a
+   #SKILL append: a new list, l1's elements followed by l2's (or, for two
+   #tables, l1 updated with l2's entries)
+   if isinstance(a, dict):
+      a.update(b or {})
+      return a
+   if isinstance(b, (list, tuple)) or b is None:
+      return list(a or []) + list(b or [])
+   return list(a or []) + [b]
 
 def append1(a,b):
    if not a:
@@ -1142,6 +1185,12 @@ def run(layermap_file,s,r,l,p):
    skill.procedures['append'] = append
    skill.procedures['append1'] = append1
    skill.procedures['mapcar'] = mapcar
+   skill.procedures['mapc'] = mapc
+   skill.procedures['member'] = member
+   skill.procedures['memq'] = member
+   skill.procedures['error'] = error
+   skill.procedures['funcall'] = funcall
+   skill.procedures['sort'] = sort
    skill.procedures['dbExternallyConnectPins'] = nullfunc
    skill.procedures['dbWeaklyConnectPins'] = nullfunc
    skill.procedures['parseString'] = parseString

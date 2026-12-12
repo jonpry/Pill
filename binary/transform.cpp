@@ -331,7 +331,11 @@ void arrayfix(SList *l){
 }
 
 void elsefix(SList *l){
-    if(l->m_atom == "if" && (l->m_list.size() > 3 || (l->m_list.size() == 3 && l->m_list[2]->m_atom != "else"))){
+    bool has_else = false;
+    for(auto c : l->m_list)
+       if(c && c->m_atom == "else")
+          has_else = true;
+    if(l->m_atom == "if" && !has_else && l->m_list.size() >= 3){
        SList *nl = new SList(0,"else");
        nl->m_noparen=true;
        for(int i=2; i < l->m_list.size(); i++){

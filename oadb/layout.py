@@ -37,7 +37,7 @@ import struct
 from collections import namedtuple
 
 from .db import OADatabase
-from .table import ColumnTable
+from .table import ColumnTable, pool_start
 
 LPP_TABLE = 0x10c
 SHAPE_TABLE = 0x10e
@@ -80,7 +80,7 @@ def _point_lists(col, nrows):
     lens = struct.unpack_from('<%d%s' % (nrows, W[lw]), col, pos + 4)
     pos = (pos + 4 + nrows * lw + 3) & ~3
     used = struct.unpack_from('<I', col, pos + 4)[0]
-    pool = col[pos + 20 - 1:]               # offsets are 1-based
+    pool = col[pool_start(pos, ow, lw) - 1:]   # offsets are 1-based
     order = sorted(range(nrows), key=lambda k: offs[k])
     ends = {}
     for a, b in zip(order, order[1:] + [None]):
@@ -128,6 +128,19 @@ class LayoutData(OADatabase):
         d = self.table(STRING_TABLE).data
         o = ref + 0x13
         return d[o:d.index(b'\0', o)].decode('latin-1')
+
+    def pcell_skill(self):
+        """The SKILL text stored with a SKILL PCell's layout (the let() that
+        defines pcGenCell), or None. It is kept as a length-prefixed blob:
+        u32 length + a few bytes (5, 7, ... seen), u32 length, text."""
+        i = self.data.find(b'procedure(pcGenCell')
+        if i < 0:
+            return None
+        for p in range(i, max(i - 4096, 8), -1):
+            a, n = struct.unpack_from('<II', self.data, p - 8)
+            if n < a <= n + 16 and p + n > i and n < 1 << 24:
+                return self.data[p:p + n].decode('latin-1')
+        return None
 
     def lpps(self):
         """[(layer number, purpose number)] in header order."""

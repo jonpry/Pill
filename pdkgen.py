@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+#Copyright (C) 2026 Jon Pry
+#
+#This file is part of Pill.
+#
+#Pill is free software: you can redistribute it and/or modify
+#it under the terms of the GNU General Public License as published by
+#the Free Software Foundation, either version 2 of the License, or
+#(at your option) any later version.
+
+"""Generate SKILL++ PCells from an OpenAccess library with Pill.
+
+Needs the library's SKILL++ context decompiled (binary/daenerys, plus
+binary/ctxheap.py for the classes and method tables). For each cell, the
+pcGenCell procedure stored in its layout.oa is run with the parameter
+defaults it contains; the CDF and cell properties come from its data.dm,
+instance masters from the library's layout.oa files.
+
+  pdkgen.py --lib LIB --context heap.il --il DIR [--context ... --il ...] cell [cell ...]
+            [--out DIR] [--check] [--stub NAME ...]
+
+--check compares the result with the layout saved in the cell's layout.oa
+(for a PCell: its default-parameter supermaster).
+"""
+
+import argparse
+import glob
+import os
+import re
+import sys
+import tempfile
+import time
+import traceback
+from collections import Counter
+
+import interp
+import pycell
+import runtime
+from oadb.dm import DMData
+from oadb.layout import LayoutData, Rect, Text
+
+
+def pcgencell_procedure(text):
+    """The procedure(pcGenCell ...) form out of a PCell's SKILL text."""
+    i = text.find('procedure(pcGenCell')
+    depth, j = 0, i
+    in_str = False
+    while j < len(text):
+        c = text[j]
+        if in_str:
+            if c == '\\':
+                j += 1
+            elif c == '"':
+                in_str = False
+        elif c == '"':
+            in_str = True
+        elif c == ';':                      # comment to end of line
+            j = text.index('\n', j)
+            continue
+        elif c == '(':
+            depth += 1
+        elif c == ')':
+            depth -= 1
+            if depth == 0:
+                return text[i:j + 1]
+        j += 1
+    raise ValueError('unbalanced pcGenCell procedure')
+
+
+class Generator:
+    def __init__(self, lib, tech, contexts, stubs=()):
+        """contexts: [(heap dump, directory of .il files)], loaded in order."""
+        self.lib = lib
+        self.libname = os.path.basename(os.path.normpath(lib))
+        self.work = tempfile.mkdtemp(prefix='pdkgen')
+        layermap = os.path.join(self.work, 'empty.layermap')
+        open(layermap, 'w').close()
+        interp.init(layermap)
+        self.tech = interp.load_tech(tech)
+        for heap, il_dir in contexts:
+            files = sorted(glob.glob(os.path.join(il_dir, '*.il')))
+            t0 = time.time()
+            n = interp.load_context(heap, files)
+            print('%s: loaded %d SKILL++ functions in %.0fs (%d failed to compile)'
+                  % (heap, n, time.time() - t0, len(interp.load_context.failed)))
+        pycell.install(interp.skill, tech=self.tech)
+        pycell._state['master_loader'] = pycell.oa_master_loader(lib, self.tech)
+        for name in stubs:
+            interp.skill.procedures[name] = lambda *a, **k: None
+        self.procs = interp.skill.procedures
+
+    def generate(self, cell):
+        celldir = os.path.join(self.lib, cell)
+        layout = LayoutData(os.path.join(celldir, 'layout', 'layout.oa'))
+        text = layout.pcell_skill()
+        if text is None:
+            raise ValueError('%s has no SKILL PCell code' % cell)
+        src = os.path.join(self.work, cell + '.il')
+        open(src, 'w').write(pcgencell_procedure(text) + '\n')
+        before = set(self.procs)
+        interp.load(src)
+        name = [k for k in set(self.procs) - before if k.startswith('pcGenCell')][0]
+
+        dm = DMData(os.path.join(celldir, 'data.dm'))
+        cdf = pycell.read_cdf(dm.cdf(), runtime.read_datum) if dm.cdf() else None
+        pycell._state['cell_props'] = pycell.Props(
+            {p.name: p.value for p in dm.props() if p.type == 'StringProp'})
+        cv = pycell.CellView(self.libname, cell, cdf=cdf)
+        pycell.reset(cv)
+        self.procs[name](cv)
+        del self.procs[name]
+        return layout
+
+    def check(self, layout):
+        """(reference shapes, generated shapes, identical) against the saved layout."""
+        u = self.tech.dbu
+        ref = Counter()
+        for s in layout.shapes():
+            if isinstance(s, Rect):
+                ref[('R', s.layer, s.purpose) + tuple(s.box)] += 1
+            elif isinstance(s, Text):
+                ref[('T', s.layer, s.purpose) + tuple(s.origin) + (' '.join(s.text.split()),)] += 1
+            else:
+                ref[(type(s).__name__, s.layer, s.purpose, repr(s[2:]))] += 1
+        got = Counter()
+        for c in pycell._leaves():
+            if c.layer is None:
+                continue
+            lnum = self.tech.layer_by_name[c.layer.name].number if c.layer.name in self.tech.layer_by_name \
+                else {'text': 230}.get(c.layer.name, -99)
+            pnum = self.tech.purpose_by_name.get(c.layer.purpose, -99)
+            if isinstance(c, pycell.Rect) and c.box.normal():
+                b = c.box
+                got[('R', lnum, pnum) + tuple(round(v * u) for v in (b.left, b.bottom, b.right, b.top))] += 1
+            elif isinstance(c, pycell.Text):
+                got[('T', lnum, pnum, round(c.origin.x * u), round(c.origin.y * u),
+                     ' '.join(str(c.text).split()))] += 1
+            elif isinstance(c, pycell.Instance):
+                for l, b in c.shapes:
+                    got[('R', self.tech.layer_by_name[l.name].number, self.tech.purpose_by_name.get(l.purpose, -99))
+                        + tuple(round(v * u) for v in (b.left, b.bottom, b.right, b.top))] += 1
+            else:
+                got[(type(c).__name__, lnum, pnum)] += 1
+        return ref, got
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('cells', nargs='+')
+    ap.add_argument('--lib', required=True, help='OpenAccess library directory')
+    ap.add_argument('--tech', help='tech.db (default: LIB/tech.db)')
+    ap.add_argument('--context', required=True, action='append',
+                    help='heap dump from binary/ctxheap.py (repeat for several contexts)')
+    ap.add_argument('--il', required=True, action='append',
+                    help='directory of decompiled .il files, one per --context, same order')
+    ap.add_argument('--out', help='write CELL.gds here')
+    ap.add_argument('--check', action='store_true', help='compare with the saved layout')
+    ap.add_argument('--stub', action='append', default=[],
+                    help='function to define as returning nil (e.g. site customization hooks)')
+    ap.add_argument('-q', '--quiet', action='store_true', help="hide the interpreter's own output")
+    ap.add_argument('-v', '--verbose', action='store_true', help='with --check: list the differing shapes')
+    a = ap.parse_args()
+
+    real_stdout = sys.stdout
+    say = lambda *x: print(*x, file=real_stdout, flush=True)
+    if a.quiet:
+        sys.stdout = open(os.devnull, 'w')
+    if len(a.context) != len(a.il):
+        ap.error('give one --il directory per --context')
+    gen = Generator(a.lib, a.tech or os.path.join(a.lib, 'tech.db'), list(zip(a.context, a.il)), a.stub)
+    total = Counter()
+    for cell in a.cells:
+        try:
+            layout = gen.generate(cell)
+        except Exception as e:
+            total['failed'] += 1
+            say('%-40s FAILED %s: %s' % (cell, type(e).__name__, str(e)[:200]))
+            if not a.quiet:
+                traceback.print_exc()
+            continue
+        line = '%-40s %d shapes' % (cell, len(pycell._leaves()))
+        if a.out:
+            os.makedirs(a.out, exist_ok=True)
+            pycell.write_layout(os.path.join(a.out, cell + '.gds'), cell, gen.tech)
+        if a.check:
+            ref, got = gen.check(layout)
+            same = sum((ref & got).values())
+            ok = same == sum(ref.values()) == sum(got.values())
+            total['identical' if ok else 'different'] += 1
+            line += '  reference %d, identical %d%s' % (sum(ref.values()), same, '' if ok else '  DIFFERENT')
+            if not ok and a.verbose:
+                for k, v in sorted((ref - got).items(), key=str)[:20]:
+                    line += '\n    missing %s%s' % (k, ' x%d' % v if v > 1 else '')
+                for k, v in sorted((got - ref).items(), key=str)[:20]:
+                    line += '\n    extra   %s%s' % (k, ' x%d' % v if v > 1 else '')
+        else:
+            total['generated'] += 1
+        say(line)
+    say(dict(total))
+
+
+if __name__ == '__main__':
+    main()

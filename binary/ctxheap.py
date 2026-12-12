@@ -25,10 +25,11 @@ Functions are named as daenerys names its output files (label@index), so the
 dump can be read next to `daenerys -n NAMES` output. Also writes the NAMES
 file for daenerys.
 
-    ctxheap.py library.pce out.il [names.txt]
+    ctxheap.py library.pce out.il [names.txt [lambda-prefix]]
 
 Heap encoding notes (64-bit little endian):
-  - fixnums are immediates 2n+1; 0 is nil
+  - fixnums in the heap are immediates 4n+1 (code words use their own
+    encoding); 0 is nil
   - other words point at cells in 4 KB pages; a page's cell type comes from
     the block table (ctxfile.py): 1 function, 2 cons, 5 symbol, 8 float,
     9 string, 20 records
@@ -48,13 +49,14 @@ class Heap:
         self.syms = c.symbols()
         self.unbound = self.syms.get('unbound')
         self.labels = {}
+        self.prefix = ''            # for anonymous function labels (daenerys -p)
 
     # ---- rendering -------------------------------------------------------
     def fun_label(self, addr):
         start = self.c.func_start.get(addr & ~7)
         if start is None:
             return None
-        return '%s@%x' % (self.labels.get(start, 'lambda_%x' % start), start)
+        return '%s@%x' % (self.labels.get(start, '%slambda_%x' % (self.prefix, start)), start)
 
     def render(self, w, depth=0):
         """A heap word as SKILL text."""
@@ -64,7 +66,7 @@ class Heap:
         o = c.obj(w)
         if not o:
             if w & 1 and w < (1 << 40):
-                return str(struct.unpack('<q', struct.pack('<Q', w))[0] >> 1)
+                return str(struct.unpack('<q', struct.pack('<Q', w))[0] >> 2)
             return '#<core 0x%x>' % w
         t, fo = o
         if t == SYM:
@@ -182,6 +184,7 @@ def main():
     if len(sys.argv) < 3:
         sys.exit(__doc__)
     h = Heap(sys.argv[1])
+    h.prefix = sys.argv[4] if len(sys.argv) > 4 else ''
     c = h.c
 
     tables = h.method_tables()

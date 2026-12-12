@@ -44,13 +44,18 @@ class CellView(Props):
 
 
 class ParamArray(dict):
-    """Name -> value; Add returns the array so calls can chain."""
+    """Name -> value; Add returns the array so calls can chain. Like a SKILL
+    table, a missing name gives unbound."""
+    def __missing__(self, key):
+        return 'unbound'
+
     def __repr__(self):
         return 'ParamArray(%s)' % dict.__repr__(self)
 
 
 class ParamSpecArray(dict):
-    pass
+    def __missing__(self, key):
+        return 'unbound'
 
 
 class LibClass:
@@ -142,13 +147,27 @@ def Grid(cls=None):
     return grid()
 
 
-def Snap(x):
-    return iCoord(snap(x))
+def Snap(x, mode=None):
+    """Snap(x [snapType]) to the grid: toward zero by default (and TRUNC),
+    CEIL up, ROUND half up."""
+    if mode == 'CEIL':
+        how = 'CEIL'
+    elif mode == 'ROUND':
+        how = 'ROUND'
+    elif mode == 'FLOOR':
+        how = 'FLOOR'
+    else:
+        how = 'FLOOR' if float(x) >= 0 else 'CEIL'
+    return iCoord(snap(x, how))
 
 
-def Bisect(x):
-    """Half of x, on the grid (rounded down, consistently for negative values)."""
-    return iCoord(snap(float(x) / 2, 'FLOOR'))
+def Bisect(x, mode=None):
+    """Half of x in whole database units: toward zero, or up with CEIL."""
+    import math
+    u = _dbu()
+    n = int(round(float(x) / u))
+    h = math.ceil(n / 2) if mode == 'CEIL' else int(n / 2)
+    return iCoord(_q(h * u))
 
 
 def _rounding(how):
@@ -380,8 +399,11 @@ def make_Layer(name, purpose='drawing'):
     return Layer(name, purpose)
 
 
-def GetLayer(shape):
-    return shape.layer
+def GetLayer(obj, name=None, purpose='drawing'):
+    """GetLayer(shape): its layer; GetLayer(tech name [purpose]): a layer."""
+    if name is None:
+        return obj.layer
+    return make_Layer(name, purpose)
 
 
 def GetLayerName(layer):
@@ -527,6 +549,38 @@ class Grouping(Comp):
         return iter(self.comps)
 
 
+class GroupingObject(Grouping):
+    """An instance of a SKILL++ class derived from the runtime's Grouping
+    (e.g. CompoundComponent subclasses): SKILL++ slots and dispatch, and a
+    grouping of components."""
+    def __init__(self, cls):
+        import skillpp
+        object.__setattr__(self, '_cls', cls)
+        object.__setattr__(self, '_slots', {s: None for s in cls.slots})
+        Grouping.__init__(self, None)
+
+    def __getitem__(self, key):
+        if key == '__class__':
+            return self._cls
+        if key in self._slots:
+            return self._slots[key]
+        return Grouping.__getitem__(self, key)
+
+    def __setitem__(self, key, value):
+        if key == '__class__':
+            object.__setattr__(self, '_cls', value)
+        else:
+            self._slots[key] = value
+            if key == 'name':
+                self.name = value
+
+    def __contains__(self, key):
+        return key in self._slots
+
+    def __repr__(self):
+        return '<%s grouping %s>' % (self._cls.name, self.name)
+
+
 def bbox(x, layer=None):
     """Bounding box of a box, point or component (optionally on one layer)."""
     if isinstance(x, Box):
@@ -547,6 +601,10 @@ def bbox(x, layer=None):
 
 def _is_pcell(x):
     return hasattr(x, '_cls') and not isinstance(x, Comp)
+
+
+def _is_skill_object(x):
+    return hasattr(x, '_cls')
 
 
 def _leaves():
@@ -616,10 +674,19 @@ def GetBBox(obj, layer=None):
     return bbox(obj, make_Layer(layer) if layer is not None else None).copy()
 
 
-def GetLeft(x): return bbox(x).left
-def GetRight(x): return bbox(x).right
-def GetBottom(x): return bbox(x).bottom
-def GetTop(x): return bbox(x).top
+def _edges(x):
+    """Edges as stored (an inverted box keeps its values); a box with no
+    geometry at all (infinite edges) is an error."""
+    b = bbox(x)
+    if float('inf') in (abs(b.left), abs(b.bottom), abs(b.right), abs(b.top)):
+        raise ValueError('no geometry: empty bounding box of %r' % (x,))
+    return b
+
+
+def GetLeft(x): return _edges(x).left
+def GetRight(x): return _edges(x).right
+def GetBottom(x): return _edges(x).bottom
+def GetTop(x): return _edges(x).top
 def GetWidth(x): return bbox(x).width
 def GetHeight(x): return bbox(x).height
 def GetCenter(x): return bbox(x).location('CENTER_CENTER')
@@ -653,13 +720,34 @@ def _setter(side):
 SetLeft, SetRight, SetBottom, SetTop = (_setter(s) for s in ('Left', 'Right', 'Bottom', 'Top'))
 
 
-def Expand(obj, d, v=None):
-    """Expand(box coord) on all sides, or Expand(box dir coord)."""
+def Expand(obj, *args):
+    """The runtime's argument forms: (d) all sides; ((l b r t)) or (l b r t);
+    (dir d) the edges dir names; (x y); (w s e) with north = south."""
     b = obj if isinstance(obj, Box) else obj.box
-    if v is None:
-        b.expand_dir('ANY', d)
+    if len(args) == 1 and isinstance(args[0], (list, tuple)):
+        args = tuple(args[0])
+    d = None
+    if len(args) == 1:
+        w = s_ = e = n = args[0]
+    elif len(args) == 2 and isinstance(args[0], str):
+        d = args[0]
+        w = s_ = e = n = args[1]
+    elif len(args) == 2:
+        w = e = args[0]
+        s_ = n = args[1]
+    elif len(args) == 3:
+        w, s_, e = args
+        n = s_
+    elif len(args) == 4:
+        w, s_, e, n = args
     else:
-        b.expand_dir(d, v)
+        raise ValueError('Expand: invalid distances %r' % (args,))
+    l, bt, r, t = b.left, b.bottom, b.right, b.top
+    if d in (None, 'NORTH', 'NORTH_SOUTH'): t = t + n
+    if d in (None, 'EAST', 'EAST_WEST'): r = r + e
+    if d in (None, 'SOUTH', 'NORTH_SOUTH'): bt = bt - s_
+    if d in (None, 'WEST', 'EAST_WEST'): l = l - w
+    b.set(l, bt, r, t)
     return obj
 
 
@@ -836,43 +924,60 @@ def FindComp(dlo, name):
 
 # ---- enclosure rules ------------------------------------------------------------
 
-class EncRule:
-    """An enclosure rule: one value (all sides), (x y), or (left bottom right top)."""
-    def __init__(self, name, *v):
-        v = [float(e) for e in v]
-        if len(v) == 1:
-            v = v * 4
-        elif len(v) == 2:
-            v = [v[0], v[1], v[0], v[1]]
-        self.name = name
-        self.l, self.b, self.r, self.t = (iCoord(snap(e)) for e in v)
-
-    def __repr__(self):
-        return 'EncRule(%s %g %g %g %g)' % (self.name, self.l, self.b, self.r, self.t)
+class EncRule(list):
+    """An enclosure rule, as the runtime keeps it: the list (left bottom
+    right top)."""
 
 
-def make_EncRule(name, *v):
-    if len(v) == 1 and isinstance(v[0], (list, tuple)):
-        v = v[0]
-    return EncRule(name, *v)
+def make_EncRule(*args):
+    """make_EncRule(name v...) or make_EncRule((v...)): one value for all
+    sides, (x y), or (left bottom right top)."""
+    if len(args) == 1 and isinstance(args[0], (list, tuple)):
+        v = list(args[0])
+    else:
+        v = list(args[1:])
+    v = (v + [None] * 4)[:4]
+    if v[1] is None:
+        return EncRule([v[0]] * 4)
+    if v[2] is None:
+        return EncRule([v[0], v[1], v[0], v[1]])
+    return EncRule(v)
 
 
-def LEnc(r): return r.l
-def REnc(r): return r.r
-def BEnc(r): return r.b
-def TEnc(r): return r.t
-def XEnc(r): return r.l
-def YEnc(r): return r.b
+def LEnc(r): return r[0]
+def BEnc(r): return r[1]
+def REnc(r): return r[2]
+def TEnc(r): return r[3]
+def XEnc(r): return r[0]
+def YEnc(r): return r[1]
+def SideEnc(r): return r[0]
+def EndEnc(r): return r[1]
 
 
-def IncX(r, inc):
-    r.l, r.r = iCoord(snap(r.l + inc)), iCoord(snap(r.r + inc))
-    return r
+def _set_side(i):
+    def f(r, v):
+        r[i] = v
+        return r
+    return f
 
 
-def IncY(r, inc):
-    r.b, r.t = iCoord(snap(r.b + inc)), iCoord(snap(r.t + inc))
-    return r
+SetL, SetB, SetR, SetT = (_set_side(i) for i in range(4))
+for _f, _n in zip((SetL, SetB, SetR, SetT), ('SetL', 'SetB', 'SetR', 'SetT')):
+    _f.__name__ = _n
+
+
+def _inc(*sides):
+    def f(r, v):
+        for i in sides:
+            r[i] = Plus(r[i], v)
+        return r
+    return f
+
+
+IncX, IncY = _inc(0, 2), _inc(1, 3)
+IncL, IncB, IncR, IncT = _inc(0), _inc(1), _inc(2), _inc(3)
+for _f, _n in zip((IncX, IncY, IncL, IncB, IncR, IncT), ('IncX', 'IncY', 'IncL', 'IncB', 'IncR', 'IncT')):
+    _f.__name__ = _n
 
 
 # ---- pins and terminals -----------------------------------------------------------
@@ -907,8 +1012,14 @@ def make_Term(name, termType='INPUT_OUTPUT'):
     return _state['terms'].get(name) or Term(name, termType)
 
 
-def make_Pin(name, term=None):
-    return Pin(name, term if term is not None else name)
+def make_Pin(name, term=None, shape=None):
+    """make_Pin(pinname termname [shape]): the terminal is created if needed."""
+    one = lambda x: x[0] if isinstance(x, (list, tuple)) and len(x) == 1 else x
+    name, term = one(name), one(term)
+    pin = Pin(name, term if term is not None else name)
+    if shape is not None:
+        pin.shapes.append(shape)
+    return pin
 
 
 def AddShape(pin, shape):
@@ -977,8 +1088,15 @@ def make_Dictionary(*args):
     return Props()
 
 
-def Has_key(key, d):
-    return d is not None and key in d
+def Has_key(tbl, key):
+    """Has_key(table key): whether the table has a (bound) entry for key."""
+    if tbl is None:
+        return False
+    try:
+        v = tbl[key] if key in tbl else 'unbound'
+    except TypeError:
+        return False
+    return v != 'unbound'
 
 
 def Strip(x):
@@ -1004,6 +1122,13 @@ re_ = _Re(I=_pyre.I, M=_pyre.M, S=_pyre.S)
 
 def Search(re, pattern, string, flags=0):
     return _pyre.search(pattern, string or '', flags or 0) is not None or None
+
+
+def Sub(re, pattern, replace, input, flags=0):
+    """Sub(re pattern replace input [flags]): replace every match."""
+    if isinstance(input, (list, tuple)) and len(input) == 1:
+        input = input[0]
+    return _pyre.sub(pattern, replace, input or '', flags=flags or 0)
 
 
 def atoi(s):
@@ -1060,9 +1185,10 @@ def _nil(*args, **kw):
 _unique = [0]
 
 
-def Name(kind=None):
+def Name(kind=None, base='ILS'):
+    """Name(Unique [base]): "base_N" from a counter starting at 1."""
     _unique[0] += 1
-    return '__unique_%d' % _unique[0]
+    return '%s_%d' % (base, _unique[0])
 
 
 def GetName(obj):
@@ -1084,7 +1210,8 @@ def GetLib(obj=None):
 
 
 def GetCellProps(lib, cell):
-    return _state.get('cell_props') or Props()
+    """The cell's properties as a table (missing names give unbound)."""
+    return _Table(_state.get('cell_props') or {})
 
 
 def Eval(obj, frame, value):
@@ -1121,17 +1248,31 @@ def MakeGrouping(obj, name):
     return Grouping(name)
 
 
-cdfNumeric = Props(scaling_factors={'T': 1e12, 'G': 1e9, 'M': 1e6, 'K': 1e3, 'k': 1e3,
-                                    'm': 1e-3, 'u': 1e-6, 'n': 1e-9, 'p': 1e-12,
-                                    'f': 1e-15, 'a': 1e-18})
-
-
-class _ScaleTable(dict):
+class _Table(dict):
+    """A SKILL table made without a default: missing keys give unbound."""
     def __missing__(self, key):
         return 'unbound'
 
 
-cdfNumeric['scaling_factors'] = _ScaleTable(cdfNumeric['scaling_factors'])
+class _NoneTable(dict):
+    """A table made with default None (the symbol): missing keys give 'None."""
+    def __missing__(self, key):
+        return 'None'
+
+
+# cdfNumeric, as the runtime sets it up: CDF value suffixes, per-type defaults
+# for parameters missing from the CDF, and the strings read as booleans
+cdfNumeric = Props(
+    scaling_factors=_Table({'y': 1e-24, 'z': 1e-21, 'a': 1e-18, 'f': 1e-15, 'p': 1e-12,
+                            'n': 1e-09, 'u': 1e-06, 'm': 0.001, 'c': 0.01, '%': 0.01,
+                            'k': 1000, 'K': 1000, 'M': 1000000, 'G': 1e9, 'T': 1e12,
+                            'P': 1e15, 'E': 1e18, 'Z': 1e21, 'Y': 1e24}),
+    cdfDef=_Table({'scaled_coord': iCoord(0), 'coord': iCoord(0), 'float': 0.0, 'int': 0,
+                   'string': '', 'layer': '', 'boolean': None}),
+    boolean_table=_NoneTable({'True': True, 't': True, 'T': True, 'ON': True,
+                         'On': True, True: True, 'False': None, 'f': None, 'F': None,
+                         'nil': None, 'None': None, 'Off': None, 'OFF': None,
+                         None: None}))
 
 
 # ---- more of the API, and SKILL built-ins Pill lacks -----------------------------
@@ -1148,7 +1289,22 @@ def Sort(lst, *rest):
 def lowerCase(s): return s.lower()
 def upperCase(s): return s.upper()
 def reverse(lst): return list(reversed(lst or []))
-def remove(x, lst): return [e for e in (lst or []) if e != x]
+def remove(x, lst):
+    """remove(x list): the list without x; remove(key table): delete the key."""
+    if isinstance(lst, dict):
+        for k in (x, str(x).replace('\\', '')):
+            if k in lst:
+                del lst[k]
+        return lst
+    return [e for e in (lst or []) if e != x]
+
+
+def ConvertEnvobj2Table(env):
+    """A table of an environment object's (or property list's) variables."""
+    t = _Table()
+    for k in (env['?'] or []):
+        t[k] = env[k]
+    return t
 def copy(x): return list(x) if isinstance(x, list) else x
 def eq(a, b): return a is b or (isinstance(a, (str, int, float)) and a == b) or None
 def neq(a, b): return not eq(a, b)
@@ -1354,6 +1510,189 @@ def write_layout(path, cellname, tech, flatten=True):
     return top
 
 
+# ---- more runtime functions (following the runtime's own definitions) -------------
+
+def Lock(obj):
+    obj.props['locked'] = True
+    return obj
+
+
+def Unlock(obj):
+    obj.props['locked'] = None
+    return obj
+
+
+def AlignLeftToCoord(obj, x):
+    return _move(obj, float(x) - bbox(obj).left, 0)
+
+
+def AlignRightToCoord(obj, x):
+    return _move(obj, float(x) - bbox(obj).right, 0)
+
+
+def AlignBottomToCoord(obj, y):
+    return _move(obj, 0, float(y) - bbox(obj).bottom)
+
+
+def AlignTopToCoord(obj, y):
+    return _move(obj, 0, float(y) - bbox(obj).top)
+
+
+def SetX(obj, v):
+    """Point: its x; an enclosure rule (list): left and right."""
+    if isinstance(obj, Point):
+        obj.x = iCoord(_q(v))
+    else:
+        obj[0] = v
+        obj[2] = v
+    return obj
+
+
+def SetY(obj, v):
+    if isinstance(obj, Point):
+        obj.y = iCoord(_q(v))
+    else:
+        obj[1] = v
+        obj[3] = v
+    return obj
+
+
+def SetCoord(obj, direction, coord):
+    {'NORTH': SetTop, 'SOUTH': SetBottom, 'EAST': SetRight, 'WEST': SetLeft}[direction](obj, coord)
+    return obj
+
+
+def Partition(x, n):
+    """Split coordinate x n ways on the database grid: (quotient remainder)."""
+    dbu = 1.0 / _state['tech'].dbu if _state.get('tech') else grid()
+    xi, ni = int(round(float(x) / dbu)), int(round(float(n) / dbu)) if isinstance(n, iCoord) else int(n)
+    return [iCoord(_q((xi // ni) * dbu)), iCoord(_q((xi % ni) * dbu))]
+
+
+def Group(lst, i):
+    return lst[i] if lst is not None and i < len(lst) else None
+
+
+def Itemgetter(x, *rest):
+    return x
+
+
+def MakeTableFromArray(arr):
+    t = _Table()
+    for k, v in arr:
+        t[k] = v
+    return t
+
+
+def Set(*args):
+    """Set(box other): box takes other's edges; Set(box l b r t)."""
+    if len(args) == 2:
+        b, o = args[0], bbox(args[1])
+        return bbox(b).set(o.left, o.bottom, o.right, o.top) and b
+    if len(args) == 5:
+        bbox(args[0]).set(*args[1:])
+        return args[0]
+    raise NotImplementedError('Set%r' % (args,))
+
+
+def Get(table, key, default=None):
+    v = table[key] if key in table else 'unbound'
+    return default if v == 'unbound' else v
+
+
+def ShapeFilter(layer=None):
+    return layer
+
+
+def GetPoints(obj):
+    if isinstance(obj, Polygon):
+        return list(obj.points)
+    b = bbox(obj)
+    return [b.location('UPPER_LEFT'), b.location('UPPER_RIGHT'),
+            b.location('LOWER_RIGHT'), b.location('LOWER_LEFT')]
+
+
+
+def ToPathList(box, width):
+    """Points of a path running around box (width/2 inside its corner)."""
+    b = bbox(box)
+    h = Bisect(width)
+    return [Point(b.left + h, b.bottom), Point(b.right, b.bottom), Point(b.right, b.top),
+            Point(b.left, b.top), Point(b.left, b.bottom - h)]
+
+
+def Box2list(cls, box):
+    b = bbox(box)
+    return [make_iCoord(b.left), make_iCoord(b.bottom), make_iCoord(b.right), make_iCoord(b.top)]
+
+
+# ---- geometric booleans (the runtime's FgAnd/FgNot/FgXor over dbLayerAnd/...) -----
+
+def _fig_inputs(obj, layer_filter):
+    if isinstance(obj, Grouping):
+        comps = _flat_shapes(obj)
+        if layer_filter is not None:
+            f = make_Layer(layer_filter)
+            comps = [c for c in comps if c.layer == f]
+        return comps
+    return [obj]
+
+
+def _flat_shapes(g):
+    out = []
+    for c in g.comps:
+        if isinstance(c, Grouping):
+            out += _flat_shapes(c)
+        else:
+            out.append(c)
+    return out
+
+
+def _region(shapes):
+    import klayout.db as db
+    u = _dbu()
+    r = db.Region()
+    for c in shapes:
+        if isinstance(c, Rect):
+            b = c.box
+            r.insert(db.Box(*(int(round(v / u)) for v in (b.left, b.bottom, b.right, b.top))))
+        elif isinstance(c, Path):
+            r.insert(db.Path([db.Point(int(round(p.x / u)), int(round(p.y / u))) for p in c.points],
+                             int(round(c.width / u))).polygon())
+        elif isinstance(c, Polygon):
+            r.insert(db.Polygon([db.Point(int(round(p.x / u)), int(round(p.y / u))) for p in c.points]))
+        elif isinstance(c, Instance):
+            for l, b in c.shapes:
+                r.insert(db.Box(*(int(round(v / u)) for v in (b.left, b.bottom, b.right, b.top))))
+    return r
+
+
+def _dbu():
+    return 1.0 / _state['tech'].dbu if _state.get('tech') else grid()
+
+
+def _boolean(op):
+    def f(obj, comp, resultLayer, filter=None, compFilter=None):
+        a = _region(_fig_inputs(obj, filter))
+        b = _region(_fig_inputs(comp, compFilter))
+        res = {'and': a & b, 'not': a - b, 'xor': a ^ b}[op].merged()
+        layer = make_Layer(resultLayer)
+        u = _dbu()
+        g = Grouping('')
+        for poly in res.each():
+            if poly.is_box():
+                bb = poly.bbox()
+                g.add(Rect(layer, Box(bb.left * u, bb.bottom * u, bb.right * u, bb.top * u)))
+            else:
+                g.add(Polygon(layer, [Point(pt.x * u, pt.y * u) for pt in poly.each_point_hull()]))
+        return g
+    f.__name__ = {'and': 'FgAnd', 'not': 'FgNot', 'xor': 'FgXor'}[op]
+    return f
+
+
+FgAnd, FgNot, FgXor = _boolean('and'), _boolean('not'), _boolean('xor')
+
+
 def inScheme(*forms):
     return forms[-1] if forms else None
 
@@ -1388,6 +1727,14 @@ def Add(target, *args):
     if isinstance(target, (ParamArray, ParamSpecArray)):
         #ParamSpecArray.add(name, value, docString, constraint): keep the value
         target[args[0]] = args[1]
+        return target
+    if isinstance(target, Grouping):
+        #Add(group item ...) or Add(group (item ...)); one-element lists unwrap
+        items = args[0] if len(args) == 1 and isinstance(args[0], (list, tuple)) else args
+        for item in items:
+            while isinstance(item, (list, tuple)) and len(item) == 1:
+                item = item[0]
+            target.add(item)
         return target
     raise NotImplementedError('Add on %r' % (target,))
 
@@ -1457,27 +1804,68 @@ FUNCTIONS = [inScheme, importSkillVar, SetActiveCellView, ClearActiveCellView,
              make_Rect, make_Polygon, make_Path, make_Text, make_Grouping, FillBBoxWithRects,
              GetComps, GetComp, _Nth, Ungroup, Clone, Destroy, SetName, SetProps,
              SetAlignment, SetOrientation, FindComp,
-             make_EncRule, LEnc, REnc, BEnc, TEnc, XEnc, YEnc, IncX, IncY,
+             make_EncRule, LEnc, REnc, BEnc, TEnc, XEnc, YEnc, IncX, IncY, IncL, IncB, IncR, IncT,
+             SideEnc, EndEnc, SetL, SetB, SetR, SetT,
              make_Term, make_Pin, AddShape, GetShapeRefs, SetMustJoin, Find,
              Append, Pop, Len, Range, Subscript, Remove, Declare, SetArray, make_Dictionary,
-             Has_key, Strip, Replace, Join, Search, atoi, strlen, last, stringToSymbol,
+             Has_key, Strip, Replace, Join, Search, Sub, atoi, strlen, last, stringToSymbol,
              warn, err, __Str__, fboundp, Name, GetName, GetLib, GetCellProps, Eval,
              dbSetShapeColor, dbGetShapeColor, dbSetShapeColorLocked,
              dbIsShapeColoringAllowed, dbIsId, MakeGrouping,
              Abs, Max, Min, Not, FloorDiv, Sorted, Sort, lowerCase, upperCase, reverse,
              remove, copy, eq, neq, cmp, classp, slotValue, setSlotValue, IsInstance,
              CenterCenter, CenterLeft, CenterRight, Fix, Rotate180, Rotate270, GetArea,
-             IsOnGrid, SnapTowards, make_iPoint, make_PointList, make_Instance, Flatten]
-ALIASES = {'ExpandDir': Expand, 'ValueError': ValueError_}
+             IsOnGrid, SnapTowards, make_iPoint, make_PointList, make_Instance, Flatten,
+             ConvertEnvobj2Table, Lock, Unlock, AlignLeftToCoord, AlignRightToCoord,
+             AlignBottomToCoord, AlignTopToCoord, SetX, SetY, SetCoord, Partition, Group,
+             Itemgetter, MakeTableFromArray, Set, Get, ShapeFilter, GetPoints,
+             FgAnd, FgNot, FgXor, ToPathList, Box2list]
+ALIASES = {'ExpandDir': Expand, 'ExpandEdge': Expand, 'ValueError': ValueError_}
 # editing aids (stretch handles, abutment): no effect on the generated shapes
-NILS = ['ApcStretchHandle', 'ApcAutoAbutment', 'ApcAddSupportingiPODEAbutment']
+NILS = ['ApcStretchHandle', 'ApcAutoAbutment', 'ApcAddSupportingiPODEAbutment',
+        'ApcAbutEnable', 'ApcAddSupportingShapeAbutment']
 VARIABLES = {'Lib': Lib, 'Tech': Tech, 'iCoord': 'iCoord', 'Coord': 'Coord',
              'Direction': Direction, 'Location': Location, 'Orientation': Orientation,
              'TermType': TermType, 'GapStyle': GapStyle, 'SnapType': SnapType,
              'Rect': 'Rect', 'Pin': 'Pin', 'Grouping': 'Grouping', 'Layer': 'Layer',
              'Box': 'Box', 'Point': 'Point'}
 VARIABLES.update({d: d for d in DIRECTIONS})
-VARIABLES.update({'Unique': 'Unique', 're': re_, 'cdfNumeric': cdfNumeric, 'Term': 'Term'})
+# the runtime's other global constants (snap modes, orientations, gap styles,
+# term types, ...); location names stay as this module spells them
+VARIABLES.update({k: k for k in ('CEIL', 'TRUNC', 'ROUND', 'FLOOR', 'ROUND_CEIL', 'MINIMUM',
+                                 'DISTRIBUTE', 'MIN_CENTER', 'R0', 'R90', 'R180', 'R270', 'MX',
+                                 'MY', 'MXR90', 'MYR90', 'TRUNCATE', 'EXTEND', 'BREAK', 'CONTINUE',
+                                 'DB_UNIT', 'USER_UNIT', 'Instance', 'Net', 'Path', 'Polygon',
+                                 'Text', 'Arc', 'Line', 'PointList', 'ParamArray',
+                                 'ParamSpecArray', 'PhysicalComponent', 'DualCoordValue',
+                                 'Dictionary', 'DefaultDict', 'LayerDict', 'RulesDict', 'CDF',
+                                 'VARIABLE', 'tuple')})
+VARIABLES.update({'ROUND_CEILING': 'CEIL', 'ROUND_FLOOR': 'TRUNC', 'ROUND_HALF_UP': 'ROUND',
+                  'ANALOG': 'analog', 'CLOCK': 'clock', 'GROUND': 'ground', 'INPUT': 'input',
+                  'OUTPUT': 'output', 'INPUT_OUTPUT': 'inputOutput', 'JUMPER': 'jumper',
+                  'POWER': 'power', 'RESET': 'reset', 'SCAN': 'scan', 'SIGNAL': 'signal',
+                  'SWITCH': 'switch', 'TIEHI': 'tieHi', 'TIELO': 'tieLo', 'TIEOFF': 'tieOff',
+                  'Angle': 45.0, 'Index': 0, 'CaseLess': True, 'DotAll': True, 'MultiLine': True,
+                  'Ruleset': True, 'DeviceContext': True, 'Last': None, 'LibCellPropTable': None,
+                  'TempNodeSpec': None, 'MultiLineString': '\n\n\n'})
+VARIABLES.update({'Unique': 'Unique', 're': re_, 'cdfNumeric': cdfNumeric, 'Term': 'Term',
+                  'None': 'None',   # the runtime's "no value" marker (not nil)
+                  'True': True, 'False': None})
+
+
+def reset(cellview=None):
+    """Start a new cell: forget the previous cell's components, pins and terms."""
+    _state.update(cellview=cellview, comps=[], pins={}, terms={}, pcell=None)
+    _unique[0] = 0
+
+
+# methods the host runtime defines on its base classes; the library's own
+# methods take precedence ((generic, class) -> function)
+def _true(*args, **kw):
+    return True
+
+
+RUNTIME_METHODS = {('ApcInitClassData', 'pcObj'): _true}
 
 
 def install(skill, tech=None):
@@ -1485,6 +1873,14 @@ def install(skill, tech=None):
     import skillpp
     _state['tech'] = tech
     skillpp.native.update({'Box': Box, 'Point': Point})
+    skillpp.native_bases.update({'Grouping': GroupingObject})
+    for (gen, cls), f in RUNTIME_METHODS.items():
+        name = '_runtime_%s__%s' % (gen, cls)
+        skill.procedures[name] = f
+        table = skillpp.generics.setdefault(gen, {})
+        table.setdefault(cls, name)
+        if gen not in skill.procedures or getattr(skill.procedures[gen], '__qualname__', '').startswith('load_context'):
+            skill.procedures[gen] = skillpp.make_generic(gen)
     if _on_make not in skillpp.on_make:
         skillpp.on_make.append(_on_make)
     for f in FUNCTIONS:

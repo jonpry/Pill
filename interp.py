@@ -476,54 +476,10 @@ class Visitor(NodeVisitor):
     #This interprets boolean according to skill 
     #TODO empty list is treated as false
     def coerse(self):
-       self.c.DUP_TOP()
-       self.c.LOAD_CONST(None)
-       self.c.COMPARE_OP("==")
-       not_done = self.c.POP_JUMP_IF_FALSE()
-       self.c.POP_TOP()
-       self.c.LOAD_CONST(False) 
-       done1 = self.c.JUMP_FORWARD()
-       not_done()
-       self.c.DUP_TOP()
-       self.c.LOAD_GLOBAL("isinstance")
+       #SKILL truth: nil (None), false and the empty list are false
+       self.c.LOAD_GLOBAL("_truth")
        self.c.ROT_TWO()
-       self.c.LOAD_GLOBAL("bool")
-       self.c.CALL_FUNCTION(2)
-       not_done = self.c.POP_JUMP_IF_FALSE()
-       done2 = self.c.JUMP_FORWARD()
-       not_done()
-
-       self.c.DUP_TOP()
-       self.c.LOAD_GLOBAL("isinstance")
-       self.c.ROT_TWO()
-       self.c.LOAD_GLOBAL("BooleanProperty")
-       self.c.CALL_FUNCTION(2)
-       not_done = self.c.POP_JUMP_IF_FALSE()
-       self.c.LOAD_CONST("value")
-       self.c.BINARY_SUBSCR()
-       done3 = self.c.JUMP_FORWARD()
-       not_done()
-
-       #self.c.DUP_TOP()
-       #self.c.LOAD_CONST("hasattr")
-       #self.c.ROT_TWO()
-       #self.c.LOAD_CONST("__len__")
-       #self.c.CALL_FUNCTION(2)
-       #not_done = self.c.POP_JUMP_IF_FALSE()
-       #self.c.LOAD_ATTR("__len__")
-       #empty_list = self.c.POP_JUMP_IF_FALSE()
-       #self.c.LOAD_CONST(True)
-       #done3 = self.c.JUMP_FORWARD()
-       #self.c.LOAD_CONST(False)
-       #done4 = self.c.JUMP_FORWARD()
-       #not_done()
-       self.c.POP_TOP()
-       self.c.LOAD_CONST(True)
-       done1()
-       done2()
-       done3()
-       #done3()
-       #done4()
+       self.c.CALL_FUNCTION(1)
     def visit_derefexpr(self,node,children):
        def gen_derefexpr(ref=False,node=node,children=children):
           return self.do_deref(ref,node,children)
@@ -600,7 +556,11 @@ class Visitor(NodeVisitor):
                 if i == len(children[1])-1 and ref:
                    pass
                 else: 
-                   self.c.BINARY_SUBSCR()
+                   #obj->name: nil when obj is nil or has no such property
+                   self.c.BUILD_TUPLE(2)
+                   self.c.LOAD_GLOBAL('_getprop')
+                   self.c.ROT_TWO()
+                   self.c.CALL_FUNCTION(1)
                 #stack new object
           else:
              return children[0](ref=ref)
@@ -1043,7 +1003,15 @@ class Visitor(NodeVisitor):
     def visit_case_list(self,node,children):
       #LPAR (list / assign) ws? stmts ws? RPAR case_list?
       #a key of t is the default clause
-      key = 'DEFAULT' if node.children[1].text.strip() == 't' else children[1][0]
+      text = node.children[1].text.strip()
+      if text == 't':
+         key = 'DEFAULT'
+      elif text.startswith('('):
+         #a list of keys, e.g. ((a b) ...): data, never evaluated
+         data = tuple(runtime.read_datum(text) or ())
+         key = lambda data=data: self.c.LOAD_CONST(data)
+      else:
+         key = children[1][0]
       if not children[6]:
          return ([key],[children[3]])
       v,s = children[6][0]
@@ -1086,6 +1054,8 @@ class Visitor(NodeVisitor):
             self.c.LOAD_GLOBAL("isinstance")
             self.c.ROT_TWO()
             self.c.LOAD_GLOBAL("list")
+            self.c.LOAD_GLOBAL("tuple")
+            self.c.BUILD_TUPLE(2)
             self.c.CALL_FUNCTION(2)
             #input,case,islist
             norun = self.c.POP_JUMP_IF_FALSE()
@@ -1256,7 +1226,7 @@ class Visitor(NodeVisitor):
 
     def visit_for(self,node,children):
        # FOR LPAR identifier ws? ororexpr ws? ororexpr ws? stmts RPAR
-       def gen_for(node=node,children=children):
+       def gen_for(ref=False,node=node,children=children):
           def range_compute(node=node,children=children):
               self.c.LOAD_GLOBAL('range')
               self.c.LOAD_GLOBAL('int')
@@ -1343,7 +1313,7 @@ class Visitor(NodeVisitor):
 
     def visit_foreach(self,node,children):
        # FOREACH LPAR identifier ws? ororexpr ws? stmts RPAR
-       def gen_foreach(node=node,children=children):
+       def gen_foreach(ref=False,node=node,children=children):
           def loop(node=node,children=children):
              children[6]()
              self.c.POP_TOP()
@@ -1403,7 +1373,7 @@ class Visitor(NodeVisitor):
        self.c.LOAD_CONST("\n")
        self.c.PRINT_EXPR()
 
-    def bind_params(self, required, spec):
+    def bind_params(self, required, spec, body_text=''):
        ##bound = bindArgs(args, kwargs, required, optional, key, rest)
        opt = tuple(n for k, n, g in spec if k == '@optional')
        key = tuple(n for k, n, g in spec if k == '@key')
@@ -1429,7 +1399,13 @@ class Visitor(NodeVisitor):
              self.c.LOAD_FAST('#bound')
              self.c.LOAD_ATTR('get')
              self.c.LOAD_CONST(name)
-             self.c.CALL_FUNCTION(1)
+             if kind in ('', '@rest', '@aux') or ("boundp('%s)" % name) not in body_text:
+                self.c.CALL_FUNCTION(1)
+             else:
+                #an @optional/@key parameter the body tests with boundp (a
+                #default given in the body): unbound until supplied or set
+                self.c.LOAD_CONST('unbound')
+                self.c.CALL_FUNCTION(2)
              store(name)
              continue
           #value if supplied, else the default (evaluated now)
@@ -1575,7 +1551,7 @@ class Visitor(NodeVisitor):
                  self.c.LOAD_CONST(e)
                  self.c.STORE_SUBSCR()
            else:
-              self.bind_params(required, spec)
+              self.bind_params(required, spec, node.text)
 
 
            self.c.LOAD_CONST(None) #Nil is default return value
@@ -1802,10 +1778,36 @@ def load_tech(path):
    runtime.set_dbu(1.0 / tf.dbu)
    return tf
 
+def _truth(x):
+   #SKILL truth for conditions: nil, false and '() are false, anything else
+   #(0 and "" included) is true
+   if x is None or x is False:
+      return False
+   if isinstance(x, (list, tuple)) and not x:
+      return False
+   if isinstance(x, BooleanProperty):
+      return x['value']
+   return True
+
+def _getprop(pair):
+   #SKILL obj->name (getq): nil for a nil object or a missing property
+   obj, name = pair
+   if obj is None:
+      return None
+   try:
+      return obj[name]
+   except (KeyError, IndexError, TypeError):
+      if isinstance(obj, (list, tuple)) and isinstance(name, str):
+         #a disembodied property list (nil name value ...)
+         for i in range(1, len(obj) - 1, 2):
+            if obj[i] == name:
+               return obj[i + 1]
+      return None
+
 class CompileError(Exception):
    pass
 
-def load_context(heap_dump, il_files, version=1):
+def load_context(heap_dump, il_files, version=5):
    """Load a decompiled SKILL++ context: classes and method tables from a
    ctxheap.py dump, function bodies from daenerys .il files (named
    label@index.il). Functions called but defined nowhere get placeholders

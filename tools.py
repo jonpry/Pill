@@ -15,15 +15,28 @@
 #You should have received a copy of the GNU General Public License
 #along with Pill.  If not, see <http://www.gnu.org/licenses/>.
 
+def _hashable(key):
+   #SKILL tables can be keyed by lists
+   if isinstance(key, list):
+      return tuple(_hashable(k) for k in key)
+   return key
+
 class SkillTable(dict):
    def __init__(self,name="",default=None):
        self.name = name,
        self.default = default
 
    def __getitem__(self,key):
+       key = _hashable(key)
        if not key in self:
           return self.default
        return dict.__getitem__(self,key)
+
+   def __setitem__(self,key,value):
+       dict.__setitem__(self,_hashable(key),value)
+
+   def __contains__(self,key):
+       return dict.__contains__(self,_hashable(key))
 
 # create proxies for wrapped object's double-underscore attributes
 class LazyMeta(type):
