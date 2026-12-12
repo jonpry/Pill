@@ -18,6 +18,7 @@ Dispatch is on the class of the first argument along its precedence list,
 then t. callNextMethod/nextMethodp use a stack of dispatch frames.
 """
 
+import copy
 import re
 
 classes = {}            # name -> SkillClass
@@ -56,7 +57,7 @@ class SkillObject:
 
     def __getitem__(self, key):
         if key == '__class__':
-            return self._cls
+            return getattr(self, '_bag', None) or self._cls
         return self._slots.get(key)
 
     def __setitem__(self, key, value):
@@ -198,8 +199,19 @@ def allocateInstance(cls):
 on_make = []            # hooks called with each new instance (before initializeInstance)
 
 
+def instance_bag(obj):
+    """The runtime's apcGen initializeInstance gives each PCell object its own
+    __class__ property table, so per-cell data (cdf_map, pBag, flags set by
+    ApcInitClassData...) does not carry over to the next cell of the class."""
+    bag = copy.copy(obj._cls)
+    bag.data = {'__name__': obj._cls.name, 'self': obj}
+    object.__setattr__(obj, '_bag', bag)
+
+
 def makeInstance(cls, **initargs):
     obj = allocateInstance(cls)
+    if hasattr(obj, '_cls') and 'apcGen' in obj._cls.cpl:
+        instance_bag(obj)
     for hook in on_make:
         hook(obj)
     for k, v in initargs.items():
@@ -230,7 +242,10 @@ def apply(fn, *args):
 
 def Hasattr(obj, name):
     if hasattr(obj, '_slots'):
-        return name in obj._slots and obj._slots[name] is not None
+        if name in obj._slots:
+            return obj._slots[name] is not None
+        bag = getattr(obj, '_bag', None)     # not a slot: the __class__ table
+        return bag is not None and name in bag.data
     if isinstance(obj, SkillClass):
         return name in obj.data
     return False
@@ -330,15 +345,26 @@ def load_heap_dump(path, read_datum, names_by_addr=None):
                 classes[s] = SkillClass(s, [x for x in c.supers[c.supers.index(s) + 1:]])
 
 
+RUNTIME_CLASS_VARIABLES = {
+    'apcGen', 'AttrDict', 'Box', 'CompoundComponent', 'Exception', 'Grouping',
+    'GroupingRef', 'iBox', 'InstanceArray', 'InstanceArrayRef', 'InstanceRef',
+    'InstPin', 'iPoint', 'MultiPath', 'ParamSpec', 'pcGrid', 'pcObj', 'pcSet',
+    'pcTransform', 'PhysCompRef', 'Point', 'PROG_RETURN', 'Rect', 'ShapeRef',
+    'str', 'string'}
+
+
 def install(procedures, variables=None):
-    """Install the SKILL++ functions and a dispatcher for every generic;
-    class objects become global variables named after their class."""
+    """Install the SKILL++ functions and a dispatcher for every generic.
+    defclass binds no variable: only the classes the runtime itself binds
+    ((setq Rect (findClass 'Rect)) ...) become global variables; other class
+    names stay unbound (nil), which (eqv nil) methods rely on."""
     global _procs, _vars
     _procs = procedures
     _vars = variables
     if variables is not None:
         for name, c in classes.items():
-            variables.setdefault(name, c)
+            if name in RUNTIME_CLASS_VARIABLES:
+                variables.setdefault(name, c)
     for f in FUNCTIONS:
         procedures[f.__name__] = f
     for g in generics:

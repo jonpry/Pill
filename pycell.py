@@ -112,6 +112,11 @@ def _q(x):
     return round(float(x), 9)
 
 
+def _mfg_grid():
+    tech = _state.get('tech')
+    return (tech['mfgGridResolution'] if tech is not None else None) or grid()
+
+
 def grid():
     return _state.get('grid') or 0.001
 
@@ -121,7 +126,8 @@ def snap(x, how='ROUND', step=None):
     n = float(x) / step
     import math
     n = {'ROUND': lambda v: math.floor(v + 0.5), 'CEIL': lambda v: math.ceil(v - 1e-9),
-         'FLOOR': lambda v: math.floor(v + 1e-9)}[how](n)
+         'FLOOR': lambda v: math.floor(v + 1e-9),
+         'TRUNC': lambda v: math.floor(v + 1e-9) if v >= 0 else math.ceil(v - 1e-9)}[how](n)
     return _q(n * step)
 
 
@@ -129,10 +135,16 @@ class iCoord(float):
     pass
 
 
-def make_iCoord(x=0):
+def make_iCoord(x=0, unit_type='USER_UNIT', snapType='ROUND'):
+    """An iCoord: x in user units snapped (ROUND, TRUNC, CEIL) to the grid,
+    or with unit_type DB_UNIT, x grid steps."""
     if isinstance(x, (list, tuple)):
-        return [make_iCoord(e) for e in x]
-    return iCoord(snap(x))
+        return [make_iCoord(e, unit_type, snapType) for e in x]
+    if isinstance(x, str):
+        x = make_Float(x)
+    if unit_type == 'DB_UNIT':
+        return iCoord(_q(float(x) * grid()))
+    return iCoord(snap(x, snapType or 'ROUND'))
 
 
 def ToFloat(x):
@@ -244,8 +256,19 @@ def make_Int(x=0):
     return int(float(x))
 
 
-def make_Float(x=0.0):
-    return float(x)
+def make_Float(x=0.0, *rest):
+    """Numbers as floats; strings through cdfParseFloatString ("" stays "")."""
+    if isinstance(x, str):
+        if x == '':
+            return ''
+        import runtime as _rt
+        v = _rt.cdfParseFloatString(x)
+        if isinstance(v, str):
+            v = _rt.cdfParseFloatString('1' + v)
+        return v
+    if isinstance(x, (int, float)):
+        return float(x)
+    return 0.0
 
 
 def make_Str(x=''):
@@ -278,6 +301,8 @@ def make_Point(x=0, y=0):
 
 class Box:
     """left/bottom/right/top; a box with no extent (inverted) is not normal."""
+    ibox = False        # made by make_iBox: centers bisect on the grid; else SKILL Box semantics
+
     def __init__(self, l=float('inf'), b=float('inf'), r=float('-inf'), t=float('-inf')):
         self.set(l, b, r, t)
 
@@ -287,7 +312,9 @@ class Box:
         return self
 
     def copy(self):
-        return Box(self.left, self.bottom, self.right, self.top)
+        b = Box(self.left, self.bottom, self.right, self.top)
+        b.ibox = self.ibox
+        return b
 
     def __getitem__(self, k):
         return {'left': self.left, 'bottom': self.bottom, 'right': self.right, 'top': self.top,
@@ -320,19 +347,28 @@ class Box:
     def move(self, dx, dy):
         return self.set(self.left + dx, self.bottom + dy, self.right + dx, self.top + dy)
 
-    def location(self, loc):
+    def center(self, exact=False):
+        """(x, y) center: an iBox's bisects on the grid; a Box's is exact
+        (GetLocationPoint) or truncated to the manufacturing grid (GetCenter)."""
+        x, y = (self.left + self.right) / 2, (self.bottom + self.top) / 2
+        if self.ibox:
+            return snap(x, 'FLOOR'), snap(y, 'FLOOR')
+        if exact:
+            return _q(x), _q(y)
+        return snap(x, 'TRUNC', _mfg_grid()), snap(y, 'TRUNC', _mfg_grid())
+
+    def location(self, loc, exact=True):
         """Point for a Location name."""
         v, h = loc.split('_')
-        x = {'LEFT': self.left, 'RIGHT': self.right,
-             'CENTER': snap((self.left + self.right) / 2, 'FLOOR')}[h]
-        y = {'LOWER': self.bottom, 'UPPER': self.top,
-             'CENTER': snap((self.bottom + self.top) / 2, 'FLOOR')}[v]
+        cx, cy = self.center(exact) if 'CENTER' in (v, h) else (None, None)
+        x = {'LEFT': self.left, 'RIGHT': self.right, 'CENTER': cx}[h]
+        y = {'LOWER': self.bottom, 'UPPER': self.top, 'CENTER': cy}[v]
         return Point(x, y)
 
     def coord(self, d):
         return {'NORTH': self.top, 'SOUTH': self.bottom, 'EAST': self.right, 'WEST': self.left,
-                'NORTH_SOUTH': snap((self.bottom + self.top) / 2, 'FLOOR'),
-                'EAST_WEST': snap((self.left + self.right) / 2, 'FLOOR')}[d]
+                'NORTH_SOUTH': self.center()[1],
+                'EAST_WEST': self.center()[0]}[d]
 
     def expand_dir(self, d, v):
         sides = _sides(d)
@@ -365,7 +401,9 @@ def make_iBox(*args):
     b = _box_args(args)
     if not b.normal():
         return b
-    return b.set(*(snap(v) for v in (b.left, b.bottom, b.right, b.top)))
+    b.set(*(snap(v) for v in (b.left, b.bottom, b.right, b.top)))
+    b.ibox = True
+    return b
 
 
 def IsNormal(x):
@@ -561,7 +599,7 @@ class GroupingObject(Grouping):
 
     def __getitem__(self, key):
         if key == '__class__':
-            return self._cls
+            return getattr(self, '_bag', None) or self._cls
         if key in self._slots:
             return self._slots[key]
         return Grouping.__getitem__(self, key)
@@ -689,7 +727,7 @@ def GetBottom(x): return _edges(x).bottom
 def GetTop(x): return _edges(x).top
 def GetWidth(x): return bbox(x).width
 def GetHeight(x): return bbox(x).height
-def GetCenter(x): return bbox(x).location('CENTER_CENTER')
+def GetCenter(x): return bbox(x).location('CENTER_CENTER', exact=False)
 def GetCenterX(x): return bbox(x).coord('EAST_WEST')
 def GetCenterY(x): return bbox(x).coord('NORTH_SOUTH')
 def GetCoord(x, d): return bbox(x).coord(d)
@@ -824,11 +862,16 @@ def make_Grouping(name=None, comps=None):
 
 def FillBBoxWithRects(cls, layer, box, width=None, height=None, spaceX=None, spaceY=None,
                       gapStyle='MINIMUM', group=None):
-    """Fill box with width x height rectangles at least spaceX/spaceY apart."""
+    """Fill box with width x height rectangles at least spaceX/spaceY apart
+    (rodFillBBoxWithRects: positions on the manufacturing grid). With
+    DISTRIBUTE, a lone rectangle that spans the box in one direction is
+    moved back to the box's edge there, as the runtime does."""
     box = bbox(box)
     layer = make_Layer(layer)
     if None in (width, height, spaceX, spaceY):
         raise NotImplementedError('FillBBoxWithRects without explicit sizes needs design rules')
+    tech = _state.get('tech')
+    mfg = tech['mfgGridResolution'] if tech is not None else None
 
     def axis(lo, hi, size, space):
         n = int((hi - lo + space + 1e-9) // (size + space))
@@ -836,16 +879,30 @@ def FillBBoxWithRects(cls, layer, box, width=None, height=None, spaceX=None, spa
             return []
         used = n * size + (n - 1) * space
         if gapStyle == 'DISTRIBUTE' and n > 1:
-            gap = snap((hi - lo - n * size) / (n - 1), 'FLOOR')
-            start = lo
+            # spare space in whole grid steps; the first gaps take one more step
+            step = mfg or grid()
+            spare = int(round((hi - lo - n * size) / step))
+            base, extra = divmod(spare, n - 1)
+            out, x = [], lo
+            for i in range(n):
+                out.append(_q(x))
+                x += size + (base + (1 if i < extra else 0)) * step
+            return out
         else:
             gap = space
-            start = lo if gapStyle == 'MINIMUM' else snap(lo + (hi - lo - used) / 2, 'FLOOR')
-        return [start + i * (size + gap) for i in range(n)]
+            start = lo if gapStyle == 'MINIMUM' else snap(lo + (hi - lo - used) / 2, 'FLOOR', mfg)
+        return [_q(start + i * (size + gap)) for i in range(n)]
 
+    xs = axis(box.left, box.right, width, spaceX)
+    ys = axis(box.bottom, box.top, height, spaceY)
+    if gapStyle == 'DISTRIBUTE' and len(xs) * len(ys) == 1:
+        if abs(height - (box.top - box.bottom)) < 1e-9:
+            ys = [box.bottom]
+        if abs(width - (box.right - box.left)) < 1e-9:
+            xs = [box.left]
     g = group if group is not None else Grouping()
-    for x in axis(box.left, box.right, width, spaceX):
-        for y in axis(box.bottom, box.top, height, spaceY):
+    for x in xs:
+        for y in ys:
             g.add(Rect(layer, Box(x, y, x + width, y + height)))
     return g
 
@@ -1067,11 +1124,15 @@ def Subscript(lst, single=None):
     return lst[single] if single is not None else lst
 
 
-def Remove(lst, item):
-    if isinstance(lst, Grouping):
-        lst.comps.remove(item)
-    elif item in lst:
-        lst.remove(item)
+def Remove(lst, *items):
+    """Remove(table name ...) deletes the keys; Remove(list x ...) the elements."""
+    for item in items:
+        if isinstance(lst, Grouping):
+            lst.comps.remove(item)
+        elif isinstance(lst, dict):
+            lst.pop(item, None)
+        elif item in lst:
+            lst.remove(item)
     return lst
 
 
@@ -1121,7 +1182,13 @@ re_ = _Re(I=_pyre.I, M=_pyre.M, S=_pyre.S)
 
 
 def Search(re, pattern, string, flags=0):
-    return _pyre.search(pattern, string or '', flags or 0) is not None or None
+    """(whole match, group 1, ...) with "" for groups that did not take part, or nil."""
+    if isinstance(string, (list, tuple)) and len(string) == 1:
+        string = string[0]
+    m = _pyre.search(pattern, string or '', flags or 0)
+    if m is None:
+        return None
+    return [m.group(0)] + [g if g is not None else '' for g in m.groups()]
 
 
 def Sub(re, pattern, replace, input, flags=0):
@@ -1209,13 +1276,66 @@ def GetLib(obj=None):
     return LibObj(_state['cellview']['libName'])
 
 
+def GetPath(lib):
+    """The library's directory (ddGetObjReadPath), from _state['lib_paths']."""
+    return (_state.get('lib_paths') or {}).get(lib.name)
+
+
+def Proxy(obj):
+    return obj
+
+
+def _cell_props(cell=None):
+    cv = _state.get('cellview')
+    loader = _state.get('cell_props_loader')
+    if cell and loader and not (cv is not None and cv['cellName'] == cell):
+        return loader(cell)
+    return _state.get('cell_props') or {}
+
+
 def GetCellProps(lib, cell):
     """The cell's properties as a table (missing names give unbound)."""
-    return _Table(_state.get('cell_props') or {})
+    return _Table(_cell_props(cell))
+
+
+def GetProps(lib, cellName=None, viewName=None, readonly=True):
+    """A cell's property bag as a list of (name value) pairs."""
+    return [[k, v] for k, v in _cell_props(cellName).items()]
+
+
+def _clean_string(v):
+    """The runtime's CleanString: strip enclosing double quotes and spaces."""
+    if isinstance(v, str):
+        while len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+            v = v[1:-1]
+        v = v.strip(' ')
+    return v
 
 
 def Eval(obj, frame, value):
-    return value
+    """The runtime's Eval on a property-bag string: "(...)" reads as quoted
+    data, numbers become numbers, one-element lists unwrap, and a string
+    naming a bound variable evaluates to it. Strings with self.x
+    expressions are returned as they are."""
+    import runtime as _rt, skillpp
+    v = _clean_string(value)
+    if isinstance(v, str) and 'self.' in v:
+        return v
+    if isinstance(v, str):
+        if v.startswith('(') and v.endswith(')'):
+            v = _rt.read_datum(v)
+        elif v[:1] in '+-.0123456789' and v:
+            for conv in (int, float):
+                try:
+                    v = conv(v)
+                    break
+                except ValueError:
+                    pass
+    while isinstance(v, (list, tuple)) and len(v) == 1:
+        v = v[0]
+    if isinstance(v, str) and skillpp._vars is not None and v in skillpp._vars:
+        v = skillpp._vars[v]
+    return v
 
 
 # shape coloring (double patterning) is recorded on the shape
@@ -1739,9 +1859,11 @@ def Add(target, *args):
     raise NotImplementedError('Add on %r' % (target,))
 
 
-def Open(what, cv):
+def Open(what, arg=None, *rest, **kw):
     if what is Tech:
         return _state['tech']
+    if isinstance(what, LibClass):         # Open(Lib name): the library, or nil
+        return LibObj(arg) if arg in (_state.get('lib_paths') or {}) else None
     raise NotImplementedError('Open %r' % (what,))
 
 
@@ -1809,7 +1931,7 @@ FUNCTIONS = [inScheme, importSkillVar, SetActiveCellView, ClearActiveCellView,
              make_Term, make_Pin, AddShape, GetShapeRefs, SetMustJoin, Find,
              Append, Pop, Len, Range, Subscript, Remove, Declare, SetArray, make_Dictionary,
              Has_key, Strip, Replace, Join, Search, Sub, atoi, strlen, last, stringToSymbol,
-             warn, err, __Str__, fboundp, Name, GetName, GetLib, GetCellProps, Eval,
+             warn, err, __Str__, fboundp, Name, GetName, GetLib, GetCellProps, GetProps, GetPath, Proxy, Eval,
              dbSetShapeColor, dbGetShapeColor, dbSetShapeColorLocked,
              dbIsShapeColoringAllowed, dbIsId, MakeGrouping,
              Abs, Max, Min, Not, FloorDiv, Sorted, Sort, lowerCase, upperCase, reverse,
@@ -1823,8 +1945,9 @@ FUNCTIONS = [inScheme, importSkillVar, SetActiveCellView, ClearActiveCellView,
 ALIASES = {'ExpandDir': Expand, 'ExpandEdge': Expand, 'ValueError': ValueError_}
 # editing aids (stretch handles, abutment): no effect on the generated shapes
 NILS = ['ApcStretchHandle', 'ApcAutoAbutment', 'ApcAddSupportingiPODEAbutment',
-        'ApcAbutEnable', 'ApcAddSupportingShapeAbutment']
-VARIABLES = {'Lib': Lib, 'Tech': Tech, 'iCoord': 'iCoord', 'Coord': 'Coord',
+        'ApcAbutEnable', 'ApcAddSupportingShapeAbutment',
+        'dbCreateTermNetExpr']   # inherited connections: no geometry
+VARIABLES = {'DB_UNIT': 'DB_UNIT', 'USER_UNIT': 'USER_UNIT', 'Lib': Lib, 'Tech': Tech, 'iCoord': 'iCoord', 'Coord': 'Coord',
              'Direction': Direction, 'Location': Location, 'Orientation': Orientation,
              'TermType': TermType, 'GapStyle': GapStyle, 'SnapType': SnapType,
              'Rect': 'Rect', 'Pin': 'Pin', 'Grouping': 'Grouping', 'Layer': 'Layer',
@@ -1865,7 +1988,14 @@ def _true(*args, **kw):
     return True
 
 
-RUNTIME_METHODS = {('ApcInitClassData', 'pcObj'): _true}
+def _apcgen_init(self, *args, **kw):
+    # the runtime's apcGen initializeInstance: its fresh __class__ table is
+    # made by skillpp.makeInstance, its grid and cellview maps live in _state
+    return self
+
+
+RUNTIME_METHODS = {('ApcInitClassData', 'pcObj'): _true,
+                   ('initializeInstance', 'apcGen'): _apcgen_init}
 
 
 def install(skill, tech=None):

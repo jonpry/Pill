@@ -13,11 +13,16 @@
 Needs the library's SKILL++ context decompiled (binary/daenerys, plus
 binary/ctxheap.py for the classes and method tables). For each cell, the
 pcGenCell procedure stored in its layout.oa is run with the parameter
-defaults it contains; the CDF and cell properties come from its data.dm,
-instance masters from the library's layout.oa files.
+defaults it contains (and the supermaster's own parameter values, when the
+layout stores them); the CDF and cell properties come from its data.dm,
+instance masters from the library's layout.oa files. Each cell starts from
+the loaded state, so a batch gives the same results as single runs.
 
   pdkgen.py --lib LIB --context heap.il --il DIR [--context ... --il ...] cell [cell ...]
-            [--out DIR] [--check] [--stub NAME ...]
+            [--out DIR] [--check] [--stub NAME ...] [--set NAME=VALUE ...]
+
+--set binds a SKILL global that the library expects its site environment to
+set (VALUE is SKILL data: nil, t, a number, a string).
 
 --check compares the result with the layout saved in the cell's layout.oa
 (for a PCell: its default-parameter supermaster).
@@ -36,6 +41,7 @@ from collections import Counter
 import interp
 import pycell
 import runtime
+import skillpp
 from oadb.dm import DMData
 from oadb.layout import LayoutData, Rect, Text
 
@@ -85,9 +91,21 @@ class Generator:
                   % (heap, n, time.time() - t0, len(interp.load_context.failed)))
         pycell.install(interp.skill, tech=self.tech)
         pycell._state['master_loader'] = pycell.oa_master_loader(lib, self.tech)
+        pycell._state['cell_props_loader'] = self.cell_props
+        pycell._state['lib_paths'] = {self.libname: os.path.abspath(lib)}
         for name in stubs:
             interp.skill.procedures[name] = lambda *a, **k: None
         self.procs = interp.skill.procedures
+
+    def cell_props(self, cell, dm=None):
+        """A cell's string and float properties (its data.dm property bag)."""
+        if dm is None:
+            path = os.path.join(self.lib, cell, 'data.dm')
+            if not os.path.exists(path):
+                return pycell.Props()
+            dm = DMData(path)
+        return pycell.Props({p.name: p.value for p in dm.props()
+                             if p.type in ('StringProp', 'DoubleProp')})
 
     def generate(self, cell):
         celldir = os.path.join(self.lib, cell)
@@ -103,12 +121,36 @@ class Generator:
 
         dm = DMData(os.path.join(celldir, 'data.dm'))
         cdf = pycell.read_cdf(dm.cdf(), runtime.read_datum) if dm.cdf() else None
-        pycell._state['cell_props'] = pycell.Props(
-            {p.name: p.value for p in dm.props() if p.type == 'StringProp'})
-        cv = pycell.CellView(self.libname, cell, cdf=cdf)
+        pycell._state['cell_props'] = self.cell_props(cell, dm)
+        # a supermaster's own parameter values, when the layout stores them
+        params = {k: (None if v is False else v) for k, v in layout.pcell_params().items()}
+        cv = pycell.CellView(self.libname, cell, parameters=params, cdf=cdf)
         pycell.reset(cv)
-        self.procs[name](cv)
-        del self.procs[name]
+        # each cell starts from the loaded state: SKILL globals, dynamic
+        # bindings and method dispatch frames (a cell that fails leaves its
+        # bindings pushed)
+        variables, varstack = interp.skill.variables, interp.skill.varstack
+        saved = (dict(variables), {k: list(v) for k, v in varstack.items()}, len(skillpp._frames),
+                 {n: dict(c.data) for n, c in skillpp.classes.items()}, dict(pycell._state))
+        try:
+            self.procs[name](cv)
+        finally:
+            del self.procs[name]
+            variables.clear()
+            variables.update(saved[0])
+            varstack.clear()
+            varstack.update(saved[1])
+            del skillpp._frames[saved[2]:]
+            for n, data in saved[3].items():
+                c = skillpp.classes.get(n)
+                if c is not None:
+                    c.data.clear()
+                    c.data.update(data)
+            keep = {k: pycell._state[k] for k in ('comps', 'pins', 'terms', 'cellview', 'pcell')
+                    if k in pycell._state}
+            pycell._state.clear()
+            pycell._state.update(saved[4])
+            pycell._state.update(keep)      # this cell's output, for check/write_layout
         return layout
 
     def check(self, layout):
@@ -157,6 +199,8 @@ def main():
     ap.add_argument('--check', action='store_true', help='compare with the saved layout')
     ap.add_argument('--stub', action='append', default=[],
                     help='function to define as returning nil (e.g. site customization hooks)')
+    ap.add_argument('--set', action='append', default=[], metavar='NAME=VALUE',
+                    help='bind a SKILL global the site environment would set (VALUE is SKILL data, e.g. nil, t, 1.5)')
     ap.add_argument('-q', '--quiet', action='store_true', help="hide the interpreter's own output")
     ap.add_argument('-v', '--verbose', action='store_true', help='with --check: list the differing shapes')
     a = ap.parse_args()
@@ -168,6 +212,10 @@ def main():
     if len(a.context) != len(a.il):
         ap.error('give one --il directory per --context')
     gen = Generator(a.lib, a.tech or os.path.join(a.lib, 'tech.db'), list(zip(a.context, a.il)), a.stub)
+    for binding in a.set:
+        name, _, value = binding.partition('=')
+        v = runtime.read_datum(value)
+        interp.skill.variables[name] = {'nil': None, 't': True}.get(v, v) if isinstance(v, str) else v
     total = Counter()
     for cell in a.cells:
         try:

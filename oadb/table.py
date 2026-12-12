@@ -255,12 +255,13 @@ class AppDefTable:
 #   u32 pool capacity, u32 pool bytes used, u32 ?, then 2 zero words
 #   (3 when offsets are 4 bytes wide)
 #   pool
-def pool_start(pos, ow, lw):
+def pool_start(col, pos):
     """Where a variable-length array column's pool starts, given the
-    position after its offsets and lengths and their widths: u32 capacity,
-    u32 bytes used, then zero words, one more for each of the offsets and
-    lengths that is 4 bytes wide (offsets into the pool are 1-based)."""
-    return pos + 20 + (4 if ow == 4 else 0) + (4 if lw == 4 else 0)
+    position after its offsets and lengths: u32 capacity, u32 bytes used,
+    then three zero words, and one more for each doubling of the capacity
+    past 64K (offsets into the pool are 1-based)."""
+    cap = struct.unpack_from('<I', col, pos)[0]
+    return pos + 20 + 4 * max(0, cap.bit_length() - 17)
 
 
 def var_arrays(col, nrows, elem='I'):
@@ -283,7 +284,7 @@ def var_arrays(col, nrows, elem='I'):
     pos += 4
     lens = struct.unpack_from('<%d%s' % (nrows, _W[lw]), col, pos)
     pos = (pos + nrows * lw + 3) & ~3
-    pool = pool_start(pos, ow, lw)
+    pool = pool_start(col, pos)
     size = struct.calcsize('<' + elem)
     nfields = len(struct.unpack('<' + elem, bytes(size)))
     out = []

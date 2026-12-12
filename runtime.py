@@ -41,46 +41,41 @@ def set_dbu(dbu):
    layout.dbu = dbu
 
 ######## These are implementations of Skill standard library functions
-def getsqg(*s):
-   print("*****GetSqG" + str(len(s)))
-   ret = None
-   print(s)
-   l = s[0]
+def _sqg1(obj, name):
+   """One SKILL ~> step: on a list, the property of each element."""
+   if obj is None:
+      return None
+   if isinstance(obj, props.PropertyDict):
+      if name in obj:
+         return obj[name]
+      obj = list(obj.values())
+   if isinstance(obj, (list, tuple)) and not (obj and obj[0] is None):
+      return [_sqg1(e, name) for e in obj]
+   from interp import _getprop
+   return _getprop((obj, name))
 
-   if not l:
-      return l
+def getsqg(obj, *names):
+   """obj~>a~>b"""
+   for name in names:
+      obj = _sqg1(obj, name)
+   return obj
 
-   if isinstance(l,props.PropertyDict):
-      print("was property dict")
-      if s[1] in l:
-        ret = l[s[1]]
-      else:
-        l = list(l.values())
+def sqg_ref(obj, *names):
+   """The target of obj~>a~>b = value: (object(s), last name)."""
+   return ('sqg-ref', getsqg(obj, *names[:-1]), names[-1])
 
-   if not ret:
-      if not isinstance(l,list):
-         print("not list")
-         if s[1] in l:
-           ret = l[s[1]]
-      else:
-         print("was list")
-         ret = []
-         for e in l:
-            if len(s) > 1 and s[1] in e:
-               ret.append(e[s[1]])
-         if len(ret) == 1:
-            ret = ret[0]
-         if len(ret) == 0:
-            ret = None
-   if len(s) > 2:
-      ret = getsqg(*([ret] + list(s[2:])))
-   print("*****GetSqG ret")
-   print(ret)
-   return ret
+def _sqg_set(obj, name, value):
+   if isinstance(obj, (list, tuple)) and not (obj and obj[0] is None):
+      for e in obj:
+         _sqg_set(e, name, value)
+   elif obj is not None:
+      obj[name] = value
 
-def setsqg(a,b):
-   #assert(False)
-   pass
+def setsqg(value, ref):
+   """obj~>name = value: sets the property on obj, or on each element of a list."""
+   _, obj, name = ref
+   _sqg_set(obj, name, value)
+   return value
 
 def stringp(s):
    return isinstance(s,str) or isinstance(s,props.StringProperty)
@@ -216,14 +211,15 @@ def read_datum(text):
    n = len(text)
 
    def skip():
+      #a comma outside backquote separates items (e.g. ("a","b") reads as ("a" "b"))
       nonlocal pos
-      while pos < n and text[pos].isspace():
+      while pos < n and (text[pos].isspace() or text[pos] == ','):
          pos += 1
 
    def atom():
       nonlocal pos
       out = []
-      while pos < n and not text[pos].isspace() and text[pos] not in '()"':
+      while pos < n and not text[pos].isspace() and text[pos] not in '()",':
          if text[pos] == '\\' and pos + 1 < n:
             pos += 1
          out.append(text[pos])
@@ -282,7 +278,7 @@ def read_datum(text):
    v = datum()
    skip()
    if pos != n:
-      raise ValueError('trailing text in quoted data')
+      raise ValueError('trailing text in quoted data at %d: %r' % (pos, text[max(0, pos - 60):pos + 40]))
    _datum_cache[text] = v
    return v
 
@@ -911,10 +907,24 @@ def cons(a,b):
 def xcons(a,b):
    return cons(b,a)
 
-def parseString(s,t=None):
+def parseString(s, t=None, keep_empty=None):
+   """SKILL parseString: split at any of the characters of t (default
+   whitespace), dropping empty fields."""
+   if s is None:
+      return None
    if not t:
       return s.split()
-   return s.split(t)
+   out, cur = [], ''
+   for c in s:
+      if c in t:
+         if cur or keep_empty:
+            out.append(cur)
+         cur = ''
+      else:
+         cur += c
+   if cur or keep_empty:
+      out.append(cur)
+   return out
 
 def strcat(*a):
    ret = ""
@@ -971,11 +981,12 @@ def sort(l, f=None):
    g = _fn(f)
    return sorted(l, key=functools.cmp_to_key(lambda a, b: -1 if g(a, b) else (1 if g(b, a) else 0)))
 
-def nth(i,l): #TODO: not sure about this
-   if isinstance(l,Lazy):
-      print(l.expr)
-   #   l = interp(l.expr)
-   return l[int(i)]
+def nth(i,l):
+   """SKILL nth: nil past the end of the list (or of nil)."""
+   i = int(i)
+   if not l or i < 0 or i >= len(l):
+      return None
+   return l[i]
 
 def getLast(l):
    if not l:

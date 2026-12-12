@@ -41,7 +41,7 @@ from parsimonious.grammar import Grammar, Literal
 from parsimonious.nodes import NodeVisitor, Node
 from assembler.assembler import Code, Compare, dump, CO_VARARGS, CO_VARKEYWORDS
 from dis import dis
-from runtime import getsqg, setsqg
+from runtime import getsqg, setsqg, sqg_ref
 import props
 from props import BooleanProperty
 
@@ -489,7 +489,7 @@ class Visitor(NodeVisitor):
     def visit_lderefexpr(self,node,children):
        def gen_lderefexpr(ref=False,children=children,node=node):
           if children[1]:
-             self.c.LOAD_GLOBAL("getsqg")
+             self.c.LOAD_GLOBAL("sqg_ref" if ref == "assign" else "getsqg")
              lde1 = self.c.stack_size
              #pdb.set_trace()
              children[0](ref=True)
@@ -503,10 +503,8 @@ class Visitor(NodeVisitor):
                 #stack : object, #vars, label
                 self.c.ROT_TWO()
                 self.c.POP_TOP()
-             self.c.CALL_FUNCTION(len(children[1])+1)      
-             print("******************" + str(ref))       
-             #assert(not ref)
-             return "sqg"
+             self.c.CALL_FUNCTION(len(children[1])+1)
+             return "sqg" if ref == "assign" else None
           else:
              return children[0](ref=ref) 
        return gen_lderefexpr
@@ -956,7 +954,7 @@ class Visitor(NodeVisitor):
     def visit_cond(self,node,children):
        #  COND LPAR (LPAR ((assign ws? stmts ws?)/TAU) RPAR)+ RPAR
 
-       def gen(node=node,children=children):
+       def gen(ref=False,node=node,children=children):
           self.c.LOAD_CONST(None)
           ps = self.c.stack_size
           elses = []
@@ -1330,7 +1328,7 @@ class Visitor(NodeVisitor):
                #stack: rhs
                self.c.DUP_TOP()
                #stack: rhs,rhs
-               t = children[0](ref=True)
+               t = children[0](ref="assign")
                if t == "sqg":
                   self.c.LOAD_GLOBAL("setsqg")
                   self.c.ROT_THREE()
@@ -1620,7 +1618,21 @@ else return(fibonacci(n-1) + fibonacci(n-2))
 skill = types.ModuleType("skill")
 skill.procedures = {}
 skill.iprocs = {}
-skill.variables = {}
+class _Globals(dict):
+   """SKILL global variables. SKILL++ has one namespace: an unbound name
+   reads as its function slot. A saved context keeps each class it defines
+   as a record in the class name's function slot, so such a name reads as
+   the class; a class without one (its name never bound) reads as nil."""
+   def __missing__(self, name):
+      import skillpp
+      if name in skillpp.classes:
+         return skillpp.classes[name] if name in skill.procedures else None
+      f = skill.procedures.get(name)
+      if f is not None:
+         return f
+      raise KeyError(name)
+
+skill.variables = _Globals()
 skill.varstack = {}
 
 #Code and evalstring() require different handling of parenthesis, fun
@@ -1807,7 +1819,10 @@ def _getprop(pair):
 class CompileError(Exception):
    pass
 
-def load_context(heap_dump, il_files, version=5):
+# bump when code generation changes: .ilc caches of another version are rebuilt
+COMPILER_VERSION = 6   # 6: obj~>name = value assigns
+
+def load_context(heap_dump, il_files, version=COMPILER_VERSION):
    """Load a decompiled SKILL++ context: classes and method tables from a
    ctxheap.py dump, function bodies from daenerys .il files (named
    label@index.il). Functions called but defined nowhere get placeholders

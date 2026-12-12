@@ -1766,6 +1766,12 @@ int main(int argc, char** argv){
                   string pn = a[n+q];
                   uint64_t dw = word(defs + q);
                   string dv = !dw ? "nil" : sym_str(dw);
+                  if(dv == "" && dw){
+                     //a literal default (fixnum 4n+1, string, float, list): as data
+                     dv = quoted_text(dw, 0);
+                     if(dv == "#<core>") dv = "";
+                     else if(dv.size() && dv[0] == '(') dv = "'" + dv;
+                  }
                   if(dv == "unbound" || dv == "")
                      proto.push_back(pn);
                   else

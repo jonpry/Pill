@@ -47,6 +47,10 @@ PATH, POLYGON, RECT, TEXT = 5, 7, 8, 9
 FREE = 0x8000           # class of a row freed by deleting its shape
 TEXT_DISPLAY = 0x10     # class codes from here on: text displays
 INST_TABLE = 0x105
+PARAM_TABLE = 0x10f      # a supermaster's PCell parameters (classes 0x30 + oaParamType)
+# value column (nested table) of each parameter type: int, string, app,
+# double, boolean (packed bits); others not seen
+PARAM_VALUES = {0: 0x304, 2: 0x305, 3: 0x30a, 4: 0x307, 5: 0x308}
 
 Rect = namedtuple('Rect', 'layer purpose box')               # box: (l, b, r, t) in DBU
 Text = namedtuple('Text', 'layer purpose text origin box')    # origin: (x, y) in DBU
@@ -80,7 +84,7 @@ def _point_lists(col, nrows):
     lens = struct.unpack_from('<%d%s' % (nrows, W[lw]), col, pos + 4)
     pos = (pos + 4 + nrows * lw + 3) & ~3
     used = struct.unpack_from('<I', col, pos + 4)[0]
-    pool = col[pool_start(pos, ow, lw) - 1:]   # offsets are 1-based
+    pool = col[pool_start(col, pos) - 1:]   # offsets are 1-based
     order = sorted(range(nrows), key=lambda k: offs[k])
     ends = {}
     for a, b in zip(order, order[1:] + [None]):
@@ -141,6 +145,51 @@ class LayoutData(OADatabase):
             if n < a <= n + 16 and p + n > i and n < 1 << 24:
                 return self.data[p:p + n].decode('latin-1')
         return None
+
+    def pcell_params(self):
+        """A PCell supermaster's parameters (its defaults), {name: value}:
+        int, float (double), str, or bool. {} when none are stored (most
+        libraries keep them in the CDF instead)."""
+        t = self.by_id.get(PARAM_TABLE)
+        if t is None or not t.present:
+            return {}
+        t = ColumnTable(t.data)
+        n = t.count
+        cls = t.classes()[:n]
+        rows = [i for i in range(n) if cls[i] & 0xf0 == 0x30]
+        if not rows:
+            return {}
+        idx, names = t.array(0x104), t.array(0x300)
+        cols = {}
+
+        def values(kind):
+            if kind not in cols:
+                nt = t.nested(PARAM_VALUES[kind])
+                if kind == 4:
+                    cols[kind] = nt.raw(0x300, 'd')
+                elif kind == 5:         # u32 word count, then bit k-1 of the words
+                    words = nt.raw(0x300, 'I')
+                    words = words[1:1 + words[0]]
+                    cols[kind] = lambda k: bool(words[(k - 1) // 32] >> ((k - 1) % 32) & 1)
+                elif kind == 0:         # raw int32 values
+                    cols[kind] = nt.raw(0x300, 'i')
+                else:                   # string refs (and app values) as a simple array
+                    cols[kind] = nt.array(0x300)
+            return cols[kind]
+
+        out = {}
+        for i in rows:
+            kind, k = cls[i] & 0xf, idx[i]
+            if kind not in PARAM_VALUES:
+                raise NotImplementedError('PCell parameter type %d' % kind)
+            v = values(kind)
+            if kind == 5:
+                out[self.string(names[i])] = v(k)
+            elif kind == 2:
+                out[self.string(names[i])] = self.string(v[k - 1])
+            else:
+                out[self.string(names[i])] = v[k - 1]
+        return out
 
     def lpps(self):
         """[(layer number, purpose number)] in header order."""
