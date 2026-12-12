@@ -73,6 +73,26 @@ def pcgencell_procedure(text):
     raise ValueError('unbalanced pcGenCell procedure')
 
 
+def _pkey(params):
+    """Instance parameters, comparable: floats to 1e-9, booleans as t/nil."""
+    out = []
+    for k, v in sorted((params or {}).items()):
+        if isinstance(v, bool) or v is None:
+            v = bool(v)
+        elif isinstance(v, float):
+            v = round(v, 9)
+        out.append((k, v))
+    return tuple(out)
+
+
+def _placer(orient, x, y):
+    """(x, y) -> placed by an OA orientation, then moved to (x, y)."""
+    lin = {'R0': (1, 0, 0, 1), 'R90': (0, -1, 1, 0), 'R180': (-1, 0, 0, -1), 'R270': (0, 1, -1, 0),
+           'MY': (-1, 0, 0, 1), 'MYR90': (0, -1, -1, 0), 'MX': (1, 0, 0, -1), 'MXR90': (0, 1, 1, 0)}[orient]
+    a, b, c, d = lin
+    return lambda px, py: (a * px + b * py + x, c * px + d * py + y)
+
+
 def _ring(points):
     """A polygon's points in a canonical order: closing duplicate dropped,
     starting at the smallest vertex, in the direction that sorts first."""
@@ -108,7 +128,7 @@ class Generator:
             print('%s: loaded %d SKILL++ functions in %.0fs (%d failed to compile)'
                   % (heap, n, time.time() - t0, len(interp.load_context.failed)))
         pycell.install(interp.skill, tech=self.tech)
-        pycell._state['master_loader'] = pycell.oa_master_loader(lib, self.tech)
+        pycell._state['master_loader'] = self.load_master
         pycell._state['cell_props_loader'] = self.cell_props
         pycell._state['lib_paths'] = {self.libname: os.path.abspath(lib)}
         for name in stubs:
@@ -169,6 +189,78 @@ class Generator:
             n += 1
         print('%s: %d runtime methods' % (path, n))
 
+    def load_master(self, name, params):
+        """Geometry of an instance's master "lib/cell[/view]": a PCell is
+        generated with the instance's parameters; a plain layout is read,
+        with its own instances placed."""
+        if isinstance(name, (list, tuple)):
+            name = '/'.join(name[:2])
+        parts = str(name).split('/')
+        cell = parts[1] if len(parts) > 1 else parts[0]
+        path = os.path.join(self.lib, cell, 'layout', 'layout.oa')
+        if not os.path.exists(path):
+            return None
+        layout = LayoutData(path)
+        if layout.pcell_skill() is not None:
+            return self.submaster(cell, params)
+        u = 1.0 / self.tech.dbu
+        shapes = []
+        for sh in layout.shapes():
+            if isinstance(sh, Text):
+                continue
+            layer = pycell.Layer(self.tech.layer_by_num[sh.layer].name,
+                                 self.tech.purpose_by_num.get(sh.purpose, 'purpose%d' % sh.purpose))
+            if isinstance(sh, Rect):
+                l, b, r, t = sh.box
+            else:                       # polygons and paths: their extent
+                pts = sh.points
+                xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+                l, b, r, t = min(xs), min(ys), max(xs), max(ys)
+            shapes.append((layer, pycell.Box(l * u, b * u, r * u, t * u)))
+        for inst in layout.insts():
+            geom = pycell._master('%s/%s' % (inst.lib, inst.cell), inst.params)
+            place = _placer(inst.orient, inst.x * u, inst.y * u)
+            for l, box in geom.shapes:
+                b = box.copy()
+                pycell._transform(b, place)
+                shapes.append((l, b))
+        return pycell.MasterGeom(shapes)
+
+    def master_defaults(self, cell):
+        """A PCell master's own parameter values (its supermaster's)."""
+        cache = self.__dict__.setdefault('_defaults', {})
+        if cell not in cache:
+            path = os.path.join(self.lib, cell, 'layout', 'layout.oa')
+            cache[cell] = LayoutData(path).pcell_params() if os.path.exists(path) else {}
+        return cache[cell]
+
+    def submaster(self, cell, params):
+        """A PCell submaster: generated with params in a nested run, the
+        current cell's state saved and restored around it."""
+        saved = dict(pycell._state)
+        try:
+            self.generate(cell, params)
+            shapes, named = [], {}
+
+            def leaf_shapes(c):
+                if isinstance(c, pycell.Grouping):
+                    return [x for e in c.comps for x in leaf_shapes(e)]
+                if isinstance(c, pycell.Instance):
+                    return [(l, b.copy()) for l, b in c.shapes]
+                if isinstance(c, pycell.Text) or c.layer is None:
+                    return []
+                return [(c.layer, c.bbox().copy())]
+
+            for c in pycell._leaves():
+                shapes.extend(leaf_shapes(c))
+            for c in pycell._state['comps']:
+                if c.name and c.name not in named:
+                    named[c.name] = leaf_shapes(c)
+            return pycell.MasterGeom(shapes, named)
+        finally:
+            pycell._state.clear()
+            pycell._state.update(saved)
+
     def cell_props(self, cell, dm=None):
         """A cell's string and float properties (its data.dm property bag)."""
         if dm is None:
@@ -179,7 +271,9 @@ class Generator:
         return pycell.Props({p.name: p.value for p in dm.props()
                              if p.type in ('StringProp', 'DoubleProp')})
 
-    def generate(self, cell):
+    def generate(self, cell, overrides=None):
+        """Run cell's pcGenCell (with parameter overrides, e.g. an
+        instance's); the result is left in pycell's state."""
         celldir = os.path.join(self.lib, cell)
         layout = LayoutData(os.path.join(celldir, 'layout', 'layout.oa'))
         text = layout.pcell_skill()
@@ -195,7 +289,9 @@ class Generator:
         cdf = pycell.read_cdf(dm.cdf(), runtime.read_datum) if dm.cdf() else None
         pycell._state['cell_props'] = self.cell_props(cell, dm)
         # a supermaster's own parameter values, when the layout stores them
-        params = {k: (None if v is False else v) for k, v in layout.pcell_params().items()}
+        params = dict(layout.pcell_params())
+        params.update(overrides or {})
+        params = {k: (None if v is False else v) for k, v in params.items()}
         cv = pycell.CellView(self.libname, cell, parameters=params, cdf=cdf)
         pycell.reset(cv)
         # each cell starts from the loaded state: SKILL globals, dynamic
@@ -238,13 +334,18 @@ class Generator:
                 ref[('P', s.layer, s.purpose, _ring(s.points))] += 1
             else:
                 ref[(type(s).__name__, s.layer, s.purpose, repr(s[2:]))] += 1
+        for inst in layout.insts():
+            ref[('I', inst.cell, inst.x, inst.y, inst.orient, _pkey(inst.overrides))] += 1
         got = Counter()
         for c in pycell._leaves():
-            if c.layer is None:
+            if c.layer is None and not isinstance(c, pycell.Instance):
                 continue
-            lnum = self.tech.layer_by_name[c.layer.name].number if c.layer.name in self.tech.layer_by_name \
-                else {'text': 230}.get(c.layer.name, -99)
-            pnum = self.tech.purpose_by_name.get(c.layer.purpose, -99)
+            if isinstance(c, pycell.Instance):
+                lnum = pnum = None
+            else:
+                lnum = self.tech.layer_by_name[c.layer.name].number if c.layer.name in self.tech.layer_by_name \
+                    else {'text': 230}.get(c.layer.name, -99)
+                pnum = self.tech.purpose_by_name.get(c.layer.purpose, -99)
             if isinstance(c, pycell.Rect) and c.box.normal():
                 b = c.box
                 got[('R', lnum, pnum) + tuple(round(v * u) for v in (b.left, b.bottom, b.right, b.top))] += 1
@@ -252,9 +353,14 @@ class Generator:
                 got[('T', lnum, pnum, round(c.origin.x * u), round(c.origin.y * u),
                      ' '.join(str(c.text).split()))] += 1
             elif isinstance(c, pycell.Instance):
-                for l, b in c.shapes:
-                    got[('R', self.tech.layer_by_name[l.name].number, self.tech.purpose_by_name.get(l.purpose, -99))
-                        + tuple(round(v * u) for v in (b.left, b.bottom, b.right, b.top))] += 1
+                x, y = c.origin()
+                master = c.master if isinstance(c.master, str) else '/'.join(c.master[:2])
+                cellname = master.split('/')[1] if '/' in master else master
+                #OA keeps the parameters that differ from the master's defaults
+                defaults = dict(_pkey(self.master_defaults(cellname)))
+                set_ = {k: v for k, v in _pkey(c.params)
+                        if k in c.explicit or k not in defaults or defaults[k] != v}
+                got[('I', cellname, round(x * u), round(y * u), c.orient(), tuple(sorted(set_.items())))] += 1
             elif isinstance(c, pycell.Polygon):
                 got[('P', lnum, pnum, _ring([(round(q.x * u), round(q.y * u)) for q in c.points]))] += 1
             else:

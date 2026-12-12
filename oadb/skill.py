@@ -43,6 +43,7 @@ class TechFile:
         # system purposes that tech files use without defining them
         builtin = {'drawing%d' % i: 240 + i for i in range(1, 10)}
         builtin['drawing'] = -1
+        builtin['pin'] = 251            # Virtuoso's system pin purpose (seen in layouts)
         self.purpose_by_name = dict(builtin)
         self.purpose_by_name.update({p.name: p.number for p in purposes})
         self.purpose_by_num = {v: k for k, v in builtin.items()}

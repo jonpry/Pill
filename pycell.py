@@ -653,7 +653,7 @@ def bbox(x, layer=None):
         return b
     if _is_pcell(x):                    # the pcell object: everything in the cell
         return bbox(_leaves(), layer)
-    if not isinstance(x, Comp):
+    if not isinstance(x, Comp) and not isinstance(x, CompRef):
         raise TypeError('no bounding box for %r' % (x,))
     return x.bbox(layer)
 
@@ -976,6 +976,23 @@ def Destroy(obj):
 def SetName(obj, name):
     obj.name = name
     return obj
+
+
+def SetParams(obj, name, value=None):
+    """SetParams(inst table): the instance's PCell parameters from the table
+    (its master changes); SetParams(table name value): an entry."""
+    if isinstance(obj, Instance):
+        new = {k: v for k, v in name.items() if v != 'unbound'} if isinstance(name, dict) \
+            else {name: value}
+        obj.params.update(new)
+        obj.explicit.update(new)            # stored on the instance even when default
+        obj._geom = _master(obj.master, obj.params)
+        obj.shapes = [(l, b.copy()) for l, b in obj._geom.shapes]
+        for _, b in obj.shapes:
+            _transform(b, obj._apply)
+        return value
+    obj[name] = value
+    return value
 
 
 def SetProps(obj, name, value):
@@ -1536,23 +1553,54 @@ class MissingMaster(Exception):
     pass
 
 
-def _master(name):
+class MasterGeom:
+    """A master's geometry for instances of it: shapes [(layer, Box)] and
+    named components {name: [(layer, Box)]} (for FindCompRef)."""
+    def __init__(self, shapes, named=None):
+        self.shapes, self.named = shapes, named or {}
+
+
+def _master(name, params=None):
     masters = _state.setdefault('masters', {})
-    if name not in masters:
+    key = (str(name), tuple(sorted((k, repr(v)) for k, v in (params or {}).items())))
+    if key not in masters:
         loader = _state.get('master_loader')
-        shapes = loader(name) if loader else None
-        if shapes is None:
+        geom = loader(name, params or {}) if loader else None
+        if geom is None:
             raise MissingMaster('layout of cell %s is not available' % name)
-        masters[name] = shapes
-    return masters[name]
+        masters[key] = geom if isinstance(geom, MasterGeom) else MasterGeom(geom)
+    return masters[key]
+
+
+# orientation of a transform's linear part (a b c d): x' = a x + b y, y' = c x + d y
+_ORIENT_OF = {(1, 0, 0, 1): 'R0', (0, -1, 1, 0): 'R90', (-1, 0, 0, -1): 'R180',
+              (0, 1, -1, 0): 'R270', (-1, 0, 0, 1): 'MY', (0, -1, -1, 0): 'MYR90',
+              (1, 0, 0, -1): 'MX', (0, 1, 1, 0): 'MXR90'}
 
 
 class Instance(Comp):
-    def __init__(self, master, name=None):
+    """An instance of a master (with PCell parameters): its placement is an
+    affine transform, kept as the instance moves, rotates and mirrors."""
+    def __init__(self, master, name=None, params=None):
         super().__init__()
         self.master, self.name = master, name
-        self.shapes = [(layer, box.copy()) for layer, box in _master(master)]
+        self.params = dict(params or {})
+        self.explicit = set()               # set with SetParams
+        self.xf = (1, 0, 0, 1, 0, 0)        # a b c d e f: x' = a x + b y + e, y' = c x + d y + f
         self.orientation = 'R0'
+        self._geom = _master(master, self.params)
+        self.shapes = [(layer, box.copy()) for layer, box in self._geom.shapes]
+
+    def _apply(self, x, y):
+        a, b, c, d, e, f = self.xf
+        return a * x + b * y + e, c * x + d * y + f
+
+    def origin(self):
+        return self.xf[4], self.xf[5]
+
+    def orient(self):
+        a, b, c, d = (int(round(v)) for v in self.xf[:4])
+        return _ORIENT_OF.get((a, b, c, d), '?')
 
     def bbox(self, layer=None):
         b = Box()
@@ -1564,13 +1612,69 @@ class Instance(Comp):
     def transform(self, f):
         for _, box in self.shapes:
             _transform(box, f)
+        a, b, c, d, e, g = self.xf
+        ox, oy = f(e, g)
+        x1, y1 = f(e + a, g + c)
+        x2, y2 = f(e + b, g + d)
+        self.xf = (x1 - ox, x2 - ox, y1 - oy, y2 - oy, ox, oy)
+        self.orientation = self.orient()
+
+    def named(self, name):
+        """The master's component name, placed by this instance."""
+        shapes = self._geom.named.get(name)
+        if shapes is None:
+            return None
+        out = []
+        for l, box in shapes:
+            b = box.copy()
+            _transform(b, self._apply)
+            out.append((l, b))
+        return out
 
     def clone(self):
         c = Instance.__new__(Instance)
         Comp.__init__(c)
         c.master, c.name, c.orientation = self.master, self.name, self.orientation
+        c.params, c.xf, c._geom = dict(self.params), self.xf, self._geom
+        c.explicit = set(self.explicit)
         c.shapes = [(l, b.copy()) for l, b in self.shapes]
         return c
+
+
+class CompRef:
+    """FindCompRef's result: a component inside an instance's master. Its box
+    is the component's, placed by the instance; moving it moves the
+    instance (the top of its hierarchy path)."""
+    def __init__(self, inst, name):
+        self.inst, self.name = inst, name
+        self.props = {}
+        self.layer = None
+
+    def __getitem__(self, k):
+        return self.name if k == 'name' else self.props.get(k)
+
+    def bbox(self, layer=None):
+        b = Box()
+        for l, box in self.inst.named(self.name) or []:
+            if layer is None or l == layer:
+                b.merge(box)
+        return b
+
+    def transform(self, f):
+        self.inst.transform(f)
+
+
+def FindCompRef(pcell, path, compRef=None):
+    """A component of an instance's master by "instance/component" path, or nil."""
+    parts = str(path).split('/')
+    inst = FindComp(pcell, parts[0])
+    if len(parts) == 1:
+        return inst
+    if len(parts) > 2:
+        raise NotImplementedError('FindCompRef deeper than one instance: %s' % path)
+    if not isinstance(inst, Instance) or inst.named(parts[-1]) is None:
+        return None
+    return CompRef(inst, parts[-1])
 
 
 def oa_master_loader(libdir, tech):
@@ -1580,7 +1684,7 @@ def oa_master_loader(libdir, tech):
     import os
     from oadb.layout import LayoutData, Rect as OARect, Text as OAText
 
-    def load(name):
+    def load(name, params=None):
         cell = name.split('/')[1] if '/' in name else name
         path = os.path.join(libdir, cell, 'layout', 'layout.oa')
         if not os.path.exists(path):
@@ -1604,8 +1708,11 @@ def oa_master_loader(libdir, tech):
     return load
 
 
-def make_Instance(master, name=None, *rest, **kw):
-    return Instance(master, name)
+def make_Instance(master, name=None, *rest, params=None, **kw):
+    """make_Instance(master [?name n] [?params table]): an instance of the
+    master (a PCell's with those parameters)."""
+    name = kw.get('name', name)
+    return Instance(master, name, dict(params) if params else None)
 
 
 def Flatten(obj):
@@ -2010,7 +2117,7 @@ FUNCTIONS = [inScheme, importSkillVar, SetActiveCellView, ClearActiveCellView,
              Abs, Max, Min, Not, FloorDiv, Sorted, Sort, lowerCase, upperCase, reverse,
              remove, copy, eq, neq, cmp, classp, slotValue, setSlotValue, IsInstance,
              CenterCenter, CenterLeft, CenterRight, Fix, Rotate180, Rotate270, GetArea,
-             IsOnGrid, SnapTowards, make_iPoint, make_PointList, make_Instance, Flatten,
+             IsOnGrid, SnapTowards, make_iPoint, make_PointList, make_Instance, FindCompRef, SetParams, Flatten,
              ConvertEnvobj2Table, Lock, Unlock, AlignLeftToCoord, AlignRightToCoord,
              AlignBottomToCoord, AlignTopToCoord, SetX, SetY, SetCoord, Partition, Group,
              Itemgetter, MakeTableFromArray, Set, Get, ShapeFilter, GetPoints,

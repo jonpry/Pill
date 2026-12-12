@@ -47,11 +47,13 @@ PATH, POLYGON, RECT, TEXT = 5, 7, 8, 9
 FREE = 0x8000           # class of a row freed by deleting its shape
 TEXT_DISPLAY = 0x10     # class codes from here on: text displays
 INST_TABLE = 0x105
+ORIENTS = ('R0', 'R90', 'R180', 'R270', 'MY', 'MYR90', 'MX', 'MXR90')   # oaOrient
 PARAM_TABLE = 0x10f      # a supermaster's PCell parameters (classes 0x30 + oaParamType)
 # value column (nested table) of each parameter type: int, string, app,
 # double, boolean (packed bits); others not seen
 PARAM_VALUES = {0: 0x304, 2: 0x305, 3: 0x30a, 4: 0x307, 5: 0x308}
 
+Inst = namedtuple('Inst', 'lib cell view x y orient params overrides')
 Rect = namedtuple('Rect', 'layer purpose box')               # box: (l, b, r, t) in DBU
 Text = namedtuple('Text', 'layer purpose text origin box')    # origin: (x, y) in DBU
 Polygon = namedtuple('Polygon', 'layer purpose points')       # [(x, y)] in DBU
@@ -150,13 +152,21 @@ class LayoutData(OADatabase):
         """A PCell supermaster's parameters (its defaults), {name: value}:
         int, float (double), str, or bool. {} when none are stored (most
         libraries keep them in the CDF instead)."""
-        t = self.by_id.get(PARAM_TABLE)
-        if t is None or not t.present:
+        return self._params(lambda cls, owner: cls & 0xf0 == 0x30)
+
+    def _params(self, select):
+        """{name: value} of the parameter rows (table 0x10f) for which
+        select(class, owner) holds. The class's low nibble is the
+        oaParamType; 0x30 marks the design's own parameters, 0x10/0x50 those
+        of an instance master header (owner: its 1-based row; 0x40 = set on
+        the instance rather than the default)."""
+        t = self._param_table()
+        if t is None:
             return {}
-        t = ColumnTable(t.data)
         n = t.count
         cls = t.classes()[:n]
-        rows = [i for i in range(n) if cls[i] & 0xf0 == 0x30]
+        owner = t.array(0x301)[:n] if 0x301 in t.cols else [0] * n
+        rows = [i for i in range(n) if not cls[i] & 0x8000 and select(cls[i], owner[i])]
         if not rows:
             return {}
         idx, names = t.array(0x104), t.array(0x300)
@@ -189,6 +199,77 @@ class LayoutData(OADatabase):
                 out[self.string(names[i])] = self.string(v[k - 1])
             else:
                 out[self.string(names[i])] = v[k - 1]
+        return out
+
+    def _param_table(self):
+        """The PCell parameter table. Its id varies between files (0x10f,
+        0x111, ...): found by its columns (names, owners, per-type value
+        tables) and parameter classes."""
+        if hasattr(self, '_ptab'):
+            return self._ptab
+        self._ptab = None
+        ids = [PARAM_TABLE] + [t.id for t in self.tables if t.id != PARAM_TABLE]
+        for tid in ids:
+            t = self.by_id.get(tid)
+            if t is None or not t.present:
+                continue
+            try:
+                c = ColumnTable(t.data)
+            except Exception:
+                continue
+            if not {0x104, 0x300, 0x301} <= set(c.cols):
+                continue
+            if not any(k in c.cols and c.is_nested(k) for k in PARAM_VALUES.values()):
+                continue
+            kinds = {k & 0xf for k in c.classes()[:c.count]
+                     if not k & 0x8000 and k & 0xf0 in (0x10, 0x30, 0x50)}
+            #every parameter row's type has its value table
+            if kinds and all(PARAM_VALUES.get(k) in c.cols and c.is_nested(PARAM_VALUES[k]) for k in kinds):
+                self._ptab = c
+                break
+        return self._ptab
+
+    def _master_headers(self):
+        """The instance master header table: rows naming a master
+        ("lib.cell.view", column 0x403) and PCell submaster rows pointing at
+        their supermaster's row (0x404, 1-based). Found by its columns."""
+        for t in self.tables:
+            if not t.present or t.id == INST_TABLE:
+                continue
+            try:
+                c = ColumnTable(t.data)
+            except Exception:
+                continue
+            if 0x403 in c.cols and 0x404 in c.cols and 0x407 in c.cols:
+                return c
+        return None
+
+    def insts(self):
+        """Instances: [Inst(lib, cell, view, x, y, orient, params, overrides)],
+        origin in database units, orient an OA orientation name, params the
+        master's full parameter set ({} for a plain master), overrides the
+        ones set on the instance."""
+        t = self.by_id.get(INST_TABLE)
+        if t is None or not t.present:
+            return []
+        t = ColumnTable(t.data)
+        n = t.count
+        cls = t.classes()[2:2 + n]      # (this table's class column has a 2-entry prefix)
+        hdr = t.array(0x300)[:n]
+        xy = t.raw(0x301, 'i')
+        h = self._master_headers()
+        names, supers = h.array(0x403), h.array(0x404)
+        out = []
+        for i in range(n):
+            if cls[i] & 0x8000:
+                continue
+            row = hdr[i] - 1
+            ref = names[row] or names[supers[row] - 1]
+            lib, cell, view = self.string(ref).split('.')
+            params = self._params(lambda c, o, row=row: c & 0xb0 == 0x10 and o == row + 1)
+            overrides = self._params(lambda c, o, row=row: c & 0xf0 == 0x50 and o == row + 1)
+            out.append(Inst(lib, cell, view, xy[2 * i], xy[2 * i + 1],
+                            ORIENTS[(cls[i] >> 4) & 7], params, overrides))
         return out
 
     def lpps(self):
