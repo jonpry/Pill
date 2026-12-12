@@ -597,6 +597,15 @@ class GroupingObject(Grouping):
         object.__setattr__(self, '_slots', {s: None for s in cls.slots})
         Grouping.__init__(self, None)
 
+    def clone(self):
+        """The runtime's Clone on a CompoundComponent: a new instance of the
+        class (slots unbound) holding clones of the figures."""
+        g = GroupingObject(self._cls)
+        g.name = ''
+        for c in self.comps:
+            g.add(c.clone())
+        return g
+
     def __getitem__(self, key):
         if key == '__class__':
             return getattr(self, '_bag', None) or self._cls
@@ -1364,7 +1373,15 @@ def dbIsId(x):
 t_ = True
 
 
-def MakeGrouping(obj, name):
+def MakeGrouping(obj, name=None):
+    """On the PCell: a new grouping of every figure not yet in a grouping
+    (top-level groupings, instances and shapes)."""
+    if _is_pcell(obj):
+        figs = GetComps(obj)
+        g = Grouping(name)
+        for f in figs:
+            g.add(f)
+        return g
     return Grouping(name)
 
 
@@ -1446,6 +1463,10 @@ def setSlotValue(obj, slot, v):
 
 
 def IsInstance(obj, cls):
+    if hasattr(cls, 'cpl') and not isinstance(cls, str):      # a SKILL++ class object
+        cls = cls.name
+    if hasattr(obj, '_cls'):
+        return cls in obj._cls.cpl
     return type(obj).__name__ == cls or (cls == 'Grouping' and isinstance(obj, Grouping)) \
         or (cls == 'Rect' and isinstance(obj, Rect)) or (cls == 'Instance' and type(obj).__name__ == 'Instance')
 
