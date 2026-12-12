@@ -58,13 +58,20 @@ class SkillObject:
     def __getitem__(self, key):
         if key == '__class__':
             return getattr(self, '_bag', None) or self._cls
-        return self._slots.get(key)
+        if key in self._slots:
+            return self._slots[key]
+        bag = getattr(self, '_bag', None)
+        return bag.data.get(key) if bag is not None else None
 
     def __setitem__(self, key, value):
+        #like the runtime's Setattr on a pcObj: a key that is not a slot goes
+        #to the object's __class__ table
         if key == '__class__':
             object.__setattr__(self, '_cls', value)
-        else:
+        elif key in self._slots or getattr(self, '_bag', None) is None:
             self._slots[key] = value
+        else:
+            self._bag.data[key] = value
 
     def __contains__(self, key):
         return key in self._slots
@@ -229,7 +236,8 @@ def callAs(cls, generic, *args, **kwargs):
 
 
 def isCallable(name):
-    return _name(name) in _procs and _procs[_name(name)] is not None
+    f = _procs.get(_name(name))
+    return f is not None and not getattr(f, '_missing', False)
 
 
 def apply(fn, *args):
@@ -340,11 +348,18 @@ def load_heap_dump(path, read_datum, names_by_addr=None):
             key = spec_key(spec)
             if isinstance(key, (str, tuple)):
                 table[key] = names_by_addr.get(label.split('@')[1], label.split('@')[0])
+    # SKILL++ top-level data definitions (define'd lists, strings, numbers)
+    if re.search(r"^ctxDefines = '", text, re.M):
+        for entry in quoted('ctxDefines') or []:
+            defines[entry[0]] = entry[1] if len(entry) > 1 else None
     # base classes that live in Virtuoso, not in the context
     for c in list(classes.values()):
         for s in c.supers:
             if s not in classes:
                 classes[s] = SkillClass(s, [x for x in c.supers[c.supers.index(s) + 1:]])
+
+
+defines = {}            # context name -> value of a SKILL++ top-level define
 
 
 RUNTIME_CLASS_VARIABLES = {

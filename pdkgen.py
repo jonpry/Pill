@@ -89,8 +89,11 @@ def _ring(points):
 
 
 class Generator:
-    def __init__(self, lib, tech, contexts, stubs=()):
-        """contexts: [(heap dump, directory of .il files)], loaded in order."""
+    def __init__(self, lib, tech, contexts, stubs=(), runtime_source=None, runtime_classes=('apcGen',)):
+        """contexts: [(heap dump, directory of .il files)], loaded in order.
+        runtime_source: Lisp-syntax SKILL of the host runtime's methods (e.g.
+        quoted in a decompiled runtime context); its methods on
+        runtime_classes fill in where no library or built-in method exists."""
         self.lib = lib
         self.libname = os.path.basename(os.path.normpath(lib))
         self.work = tempfile.mkdtemp(prefix='pdkgen')
@@ -111,6 +114,60 @@ class Generator:
         for name in stubs:
             interp.skill.procedures[name] = lambda *a, **k: None
         self.procs = interp.skill.procedures
+        if runtime_source:
+            self.load_runtime_methods(runtime_source, set(runtime_classes))
+
+    def load_runtime_methods(self, path, classes):
+        """Translate the runtime's s-expression methods on classes and add the
+        ones whose generic the loaded contexts use and that have no method
+        for that class yet."""
+        import skillpp
+        import sexp2skill
+        text = open(path).read()
+        forms = []
+        i = 0
+        while True:                     # the quoted s-expressions in the file
+            i = text.find("'(", i)
+            if i < 0:
+                break
+            j, depth, instr = i + 1, 0, False
+            while j < len(text):
+                ch = text[j]
+                if instr:
+                    if ch == '\\':
+                        j += 1
+                    elif ch == '"':
+                        instr = False
+                elif ch == '"':
+                    instr = True
+                elif ch == '(':
+                    depth += 1
+                elif ch == ')':
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            forms.append(text[i + 1:j + 1])
+            i = j + 1
+        src = '\n'.join(f for f in forms if 'defmethod' in f)
+        n = 0
+        for gen, cls, name, code in sorted(sexp2skill.methods(src, classes)):
+            table = skillpp.generics.get(gen)
+            if table is None or cls in table or (gen, cls) in pycell.RUNTIME_METHODS:
+                continue
+            for called in sexp2skill.called(code):
+                if called not in self.procs:
+                    self.procs[called] = interp.missing(called)
+            f = os.path.join(self.work, name + '.il')
+            open(f, 'w').write(code)
+            try:
+                interp.load(f)
+            except Exception as e:
+                print('runtime method %s for %s not loaded: %s' % (gen, cls, type(e).__name__))
+                continue
+            table[cls] = name
+            n += 1
+        print('%s: %d runtime methods' % (path, n))
 
     def cell_props(self, cell, dm=None):
         """A cell's string and float properties (its data.dm property bag)."""
@@ -218,6 +275,9 @@ def main():
     ap.add_argument('--check', action='store_true', help='compare with the saved layout')
     ap.add_argument('--stub', action='append', default=[],
                     help='function to define as returning nil (e.g. site customization hooks)')
+    ap.add_argument('--runtime-source', help="the host runtime's methods as Lisp-syntax SKILL")
+    ap.add_argument('--runtime-class', action='append', default=None,
+                    help='classes whose runtime methods to use (default apcGen)')
     ap.add_argument('--set', action='append', default=[], metavar='NAME=VALUE',
                     help='bind a SKILL global the site environment would set (VALUE is SKILL data, e.g. nil, t, 1.5)')
     ap.add_argument('-q', '--quiet', action='store_true', help="hide the interpreter's own output")
@@ -230,7 +290,8 @@ def main():
         sys.stdout = open(os.devnull, 'w')
     if len(a.context) != len(a.il):
         ap.error('give one --il directory per --context')
-    gen = Generator(a.lib, a.tech or os.path.join(a.lib, 'tech.db'), list(zip(a.context, a.il)), a.stub)
+    gen = Generator(a.lib, a.tech or os.path.join(a.lib, 'tech.db'), list(zip(a.context, a.il)), a.stub,
+                    a.runtime_source, a.runtime_class or ['apcGen'])
     for binding in a.set:
         name, _, value = binding.partition('=')
         v = runtime.read_datum(value)

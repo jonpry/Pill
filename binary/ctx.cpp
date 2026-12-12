@@ -94,6 +94,23 @@ string func_label(uint64_t start, int depth=0){
    return g_lambda_prefix + "lambda_" + to_hex(start);
 }
 
+//an @optional/@key parameter of the function being decoded
+bool is_optional_param(const string &v){
+   auto it = func_proto.find(cur_func);
+   if(it == func_proto.end()) return false;
+   bool opt = false;
+   for(auto &p : it->second){
+      if(p == "@optional" || p == "@key"){ opt = true; continue; }
+      if(p == "@rest" || p == "@aux"){ opt = false; continue; }
+      if(!opt) continue;
+      string name = p;
+      if(name.size() > 2 && name[0] == '(')
+         name = name.substr(1, name.find(' ') == string::npos ? name.size()-2 : name.find(' ')-1);
+      if(name == v) return true;
+   }
+   return false;
+}
+
 const char *codeNames[] = {"Inline Literal", "FuncCall", "KCompile", "SCompile",  
                            "GetProp", "PutProp", "Pop", "Push", 
                            "DefGlobalFun", "DefSGlobalVar", "DefSLocalVar", "SetSLocalVar", 
@@ -329,8 +346,8 @@ string quoted_text(uint64_t w, int depth){
       return "nil";
    uint64_t a = w & ~0x7ul;
    if(pgmap.find(PAGE(a)) == pgmap.end()){
-      if((w & 1) && (w >> 40) == 0)
-         return to_string(((int64_t)w) >> 2);     //fixnum in the heap: 4n+1
+      if((w & 3) == 1)
+         return to_string(((int64_t)w) >> 2);     //fixnum in the heap: 4n+1 (n may be negative)
       return "#<core>";
    }
    if(typmap[PAGE(a)] != LIST_TYPE){
@@ -478,7 +495,7 @@ SList* printins(uint64_t *pofst, vector<SList*> &stack,bool force_sym=false, int
 
     type = codeTypes[code>>1];
 
-    if(g_nameless && string(codeNames[code>>1]) == "Environment"){
+    if(string(codeNames[code>>1]) == "Environment"){
         //SKILL++ theEnvironment(): the current lexical frame. Printed with
         //its variable names, theEnvironment('(a b ...)), so an interpreter
         //without environment objects can collect them
@@ -505,9 +522,10 @@ SList* printins(uint64_t *pofst, vector<SList*> &stack,bool force_sym=false, int
         goto done;
     }
 
-    if(g_nameless && code == 0x29){
+    if(code == 0x29 && stack.size() && is_optional_param(stack.back()->m_atom)){
         //SKILL++ defaults prologue: "if this parameter is unbound" (pops
-        //the parameter); the following SetSLocalVar gives its default
+        //the parameter); the following SetSLocalVar gives its default.
+        //(The same code begins a forall over any other value.)
         iprintf(indent+1,"SDefault if unbound (skip %u)\n", u32);
         if(stack.size()){
            pending_default = 1;
@@ -640,7 +658,7 @@ SList* printins(uint64_t *pofst, vector<SList*> &stack,bool force_sym=false, int
         goto done;
       }
 
-      if(u8 == 0x15 || u8 == 0x1a || u8 == 0x41 || u8==0x14 || u8==0x17 || u8 == 0x16 || u8 == 0x8 || u8 == 0xd || u8 == 0x52 || u8 == 0x10 || u8 == 0xe || u8 == 0x19 || u8==0xf || u8==0x13) { //Just like call
+      if(u8 == 0x15 || u8 == 0x1a || u8 == 0x18 || u8 == 0x1b || u8 == 0x41 || u8==0x14 || u8==0x17 || u8 == 0x16 || u8 == 0x8 || u8 == 0xd || u8 == 0x52 || u8 == 0x10 || u8 == 0xe || u8 == 0x19 || u8==0xf || u8==0x13) { //Just like call
         vector<SList*> args;
         if(u8 == 0x10) //Case
           u32++;
@@ -972,7 +990,7 @@ SList* printins(uint64_t *pofst, vector<SList*> &stack,bool force_sym=false, int
          goto done;
       }
 
-      if(u8 == 0 && code == 0x28){
+      if(u8 == 0 && (code == 0x28 || code == 0x29)){
          ret = new SList(*pofst,"forall_begin");
          //if(do_push)
          //   stack.push_back(ret);         
@@ -1014,6 +1032,7 @@ SList* printins(uint64_t *pofst, vector<SList*> &stack,bool force_sym=false, int
          goto done;
       }
 
+      fprintf(stderr, "UNKNOWN OP type 0x%x u8 0x%x code 0x%x u32 0x%x\n", type, u8, code, u32);
       CHECK(false);
       
     }else if(type == 0x1d || type == 0x3){
@@ -1085,7 +1104,7 @@ SList* printins(uint64_t *pofst, vector<SList*> &stack,bool force_sym=false, int
         stack.push_back(ret); 
         CHECK(do_push);
         goto done;
-    }else if(type == 0x2 && g_nameless && u8 == 0x4E){
+    }else if(type == 0x2 && u8 == 0x4E){
         //SKILL++: call the closure under the arguments (how let/lambda forms
         //compile): pop u32 args, then the function
         iprintf(indent+1,"ICall closure: %u args\n", u32);
@@ -1168,6 +1187,11 @@ SList* printins(uint64_t *pofst, vector<SList*> &stack,bool force_sym=false, int
         iprintf(indent+1,"Compile: 0x%X 0x%X 0x%X 0x%lX @0x%lX\n",type,u8, code, u48, (*pofst-arytab)/8); 
         ret = 0;
         vector<SList*> args;
+        if(code == 7 && u8 == 0 && u32 == 0){
+           //FuncReturn after a value in tail position (e.g. a tail cond's
+           //clauses): control flow only, nothing to push
+           goto done;
+        }
         if(code == 5){
            ret = new SList(*pofst,"kcompile");
            //Done
@@ -1209,7 +1233,7 @@ SList* printins(uint64_t *pofst, vector<SList*> &stack,bool force_sym=false, int
         if(do_push)
            stack.push_back(ret);
         goto done;
-    }else if(type == 0x21 && g_nameless){
+    }else if(type == 0x21 && ((code>>1) == 0xa || (code>>1) == 0xb || (code>>1) == 0xc)){
         //DefSLocalVar / SetSLocalVar idx, SetSLexVar depth idx: pop one value
         uint32_t depth = (code>>1) == 0xc ? u8 : 0;
         string v = var_name(depth, u32);
@@ -1305,14 +1329,25 @@ void dump_func(uint64_t ofst, Func func, string single_func){
    if(g_nameless){
       name = new SList(0, func_label(func_index));
    } else {
-      name = printins(&nofst,stack,true,0);
+      vector<SList*> name_stack;          //the name word is not code
+      name = printins(&nofst,name_stack,true,0);
       ofst += 8;
+      //the name word: a method's reads "/* (Class) */ generic", a closure's is
+      //its own function object; use the --names label, or the anonymous
+      //label when the word is not a plain symbol
+      const string &a = name->m_atom;
+      bool plain = !a.empty() && a != "nil" && a.compare(0, 9, "anon_func") != 0;
+      for(char ch : a)
+         if(!(isalnum((unsigned char)ch) || ch == '_' || ch == '?'))
+            plain = false;
+      if(func_names.count(func_index) || !plain)
+         name = new SList(0, func_label(func_index));
    }
    name->m_forceparen=true;
    printf("CD: Name %s\n", name->m_atom.c_str());
    if(single_func != "" && name->m_atom != single_func)
       return;
-   if(g_nameless){
+   if(true){
       //parameter list as SKILL: names (escaped as symbols), unescaped
       //@optional/@key/@rest markers, and (name default) pairs
       for(auto &p : func_proto[func_index]){
@@ -1346,9 +1381,8 @@ void dump_func(uint64_t ofst, Func func, string single_func){
    consumed.insert(0);
    
 
-   uint64_t body_start = g_nameless ? func_body[func_index] - func_index : 1 + func.m_args;
-   if(g_nameless)
-      ofst = arytab + func_body[func_index]*8;
+   uint64_t body_start = func_body[func_index] - func_index;
+   ofst = arytab + func_body[func_index]*8;
    for(uint32_t i=body_start; i < func.m_len; i++){
       SList *plist=0;
       uint64_t tofst=ofst;
@@ -1491,6 +1525,8 @@ void dump_func(uint64_t ofst, Func func, string single_func){
    forfactor(proc);
    foreachfactor("foreach",proc);
    foreachfactor("setof",proc);
+   foreachfactor("forall",proc);
+   foreachfactor("exists",proc);
    arrayfix(proc);
    //condfix(proc);
    staticfactor(proc);
@@ -1738,7 +1774,8 @@ int main(int argc, char** argv){
          uint32_t n = funcs[k].m_args;
          uint64_t end = starts[k] + funcs[k].m_len;
          vector<string> a, proto;
-         if(g_nameless){
+         //(with a name word first, the same header follows it)
+         if(true){
             //Parameter header: all parameter symbols (the frame slots), then
             //for @optional/@key an ICall 0x6B marker, the keyword symbols
             //(?name, @key only), and (optional+key count + 1) default words

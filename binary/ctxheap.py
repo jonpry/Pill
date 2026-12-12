@@ -65,7 +65,7 @@ class Heap:
             return 'nil'
         o = c.obj(w)
         if not o:
-            if w & 1 and w < (1 << 40):
+            if w & 3 == 1:                    # fixnum 4n+1, n may be negative
                 return str(struct.unpack('<q', struct.pack('<Q', w))[0] >> 2)
             return '#<core 0x%x>' % w
         t, fo = o
@@ -168,6 +168,27 @@ class Heap:
                 found[cpl[0]] = (cpl[1:-1], slots or [])
         return found
 
+    def defines(self):
+        """[(name, value word)] for SKILL++ top-level definitions of data: a
+        SKILL++ symbol has one slot for its function and its value (word 4),
+        so a define'd list or string lives where a function would. Values
+        that point into Virtuoso's core heap are left out."""
+        c = self.c
+        out = []
+        for n, a in sorted(self.syms.items()):
+            t, fo = c.obj(a)
+            v = c.u64(fo + 32)
+            if not v or v == self.unbound:
+                continue
+            o = c.obj(v)
+            if o and o[0] == FUN:
+                continue
+            text = self.render(v)
+            if '#<' in text or 'function(' in text:
+                continue
+            out.append((n, v))
+        return out
+
     def globals(self):
         """[(name, value word)] for symbols with a value."""
         c = self.c
@@ -231,6 +252,11 @@ def main():
         for spec in sorted(merged[gen]):
             w('     (%s %s)\n' % (spec, h.fun_label(merged[gen][spec])))
         w('  )\n')
+    w(')\n\n')
+
+    w("ctxDefines = '(\n")
+    for nm, v in h.defines():
+        w('  (%s %s)\n' % (nm, h.render(v)))
     w(')\n\n')
 
     w(';; ---- global functions ----\n')

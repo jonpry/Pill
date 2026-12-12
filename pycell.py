@@ -417,6 +417,10 @@ class Layer:
         self.name, self.purpose = name, purpose or 'drawing'
 
     def __eq__(self, o):
+        if isinstance(o, str):              # a layer name: its drawing purpose
+            o = Layer(o)
+        elif isinstance(o, (list, tuple)) and len(o) == 2:
+            o = Layer(*o)
         return isinstance(o, Layer) and (self.name, self.purpose) == (o.name, o.purpose)
 
     def __hash__(self):
@@ -453,6 +457,14 @@ def GetPurposeName(layer):
 
 
 def IsValid(cls, layer):
+    """IsValid(Box b): a box with left <= right and bottom <= top;
+    IsValid(Direction d): a direction; IsValid(Layer name): a tech layer."""
+    if cls == 'Box' or cls is Box:
+        b = layer
+        return isinstance(b, Box) and None not in (b.left, b.right, b.top, b.bottom) \
+            and b.left <= b.right and b.bottom <= b.top
+    if cls == 'Direction' or cls is Direction:
+        return layer in ('NORTH', 'SOUTH', 'EAST', 'WEST', 'NORTH_SOUTH', 'EAST_WEST')
     tech = _state['tech']
     name = layer.name if isinstance(layer, Layer) else layer
     return tech is None or name in tech.layer_by_name
@@ -1174,7 +1186,11 @@ def Strip(x):
 
 
 def Replace(x, old, new):
-    return x.replace(old, new)
+    """The runtime's Replace: x printed as a string if it is not one, then
+    every match of the (rex) pattern old replaced by new."""
+    if not isinstance(x, str):
+        x = make_Str(x)
+    return _pyre.sub(old, new.replace('\\', '\\\\'), x)
 
 
 def Join(sep, lst):
@@ -1249,7 +1265,7 @@ def __Str__(x):
 def fboundp(name):
     from skillpp import _procs
     f = _procs.get(name) if _procs else None
-    return f is not None and getattr(f, '__qualname__', '') != 'load_context.<locals>.missing.<locals>.f'
+    return f is not None and not getattr(f, '_missing', False)
 
 
 def _nil(*args, **kw):
@@ -1999,7 +2015,59 @@ FUNCTIONS = [inScheme, importSkillVar, SetActiveCellView, ClearActiveCellView,
              AlignBottomToCoord, AlignTopToCoord, SetX, SetY, SetCoord, Partition, Group,
              Itemgetter, MakeTableFromArray, Set, Get, ShapeFilter, GetPoints,
              FgAnd, FgNot, FgXor, ToPathList, Box2list]
-ALIASES = {'ExpandDir': Expand, 'ExpandEdge': Expand, 'ValueError': ValueError_}
+def HasNoArea(x, *rest):
+    """Height or width of x's bounding box <= 0."""
+    b = bbox(x)
+    if not b.normal():
+        return True
+    return (b.top - b.bottom) <= 0 or (b.right - b.left) <= 0
+
+
+def _lindex(lst, x):
+    """SKILL lindex: x's 1-based position in lst (equal), or nil."""
+    for i, e in enumerate(lst or []):
+        if e == x:
+            return i + 1
+    return None
+
+
+def _nconc(*lists):
+    """SKILL nconc: the lists joined, the first non-nil one extended in place."""
+    out = None
+    for l in lists:
+        if not l:
+            continue
+        if out is None:
+            out = l if isinstance(l, list) else list(l)
+        else:
+            out.extend(l)
+    return out
+
+
+def _skill_type(x):
+    """SKILL type(): the type's symbol (nil is a list; a string here is a string)."""
+    if x is None or isinstance(x, (list, tuple)):
+        return 'list'
+    if isinstance(x, bool):
+        return 'symbol'
+    if isinstance(x, int):
+        return 'fixnum'
+    if isinstance(x, float):
+        return 'flonum'
+    if isinstance(x, str):
+        return 'string'
+    if isinstance(x, dict):
+        return 'assocTable'
+    if callable(x):
+        return 'funobj'
+    return 'standardObject' if hasattr(x, '_cls') else 'other'
+
+
+ALIASES = {'ExpandDir': Expand, 'ExpandEdge': Expand, 'ValueError': ValueError_,
+           'type': _skill_type, 'lindex': _lindex, 'nconc': _nconc, 'HasNoArea': HasNoArea,
+           # symbols are Python strings here
+           'symbolToString': lambda s: None if s is None else str(s),
+           'stringToSymbol': lambda s: s}
 # editing aids (stretch handles, abutment): no effect on the generated shapes
 NILS = ['ApcStretchHandle', 'ApcAutoAbutment', 'ApcAddSupportingiPODEAbutment',
         'ApcAbutEnable', 'ApcAddSupportingShapeAbutment',
@@ -2051,7 +2119,13 @@ def _apcgen_init(self, *args, **kw):
     return self
 
 
+def _apcgen_setup_grid(self, *args, **kw):
+    # the runtime's apcGen setupGrid: iCoord on the tech's manufacturing grid
+    return DefineGrid('iCoord', GetGridResolution(_state.get('tech')))
+
+
 RUNTIME_METHODS = {('ApcInitClassData', 'pcObj'): _true,
+                   ('setupGrid', 'apcGen'): _apcgen_setup_grid,
                    ('initializeInstance', 'apcGen'): _apcgen_init}
 
 

@@ -1074,6 +1074,21 @@ def substring(s,b,l=None):
   r = s[max(start,0):]
   return r if l is None else r[:l]
 
+def skill_index(s, c):
+   """SKILL index: s from the first occurrence of c's first character, or nil."""
+   if s is None or c is None:
+      return None
+   s, c = str(s), str(c)
+   i = s.find(c[:1]) if c else -1
+   return s[i:] if i >= 0 else None
+
+def skill_rindex(s, c):
+   if s is None or c is None:
+      return None
+   s, c = str(s), str(c)
+   i = s.rfind(c[:1]) if c else -1
+   return s[i:] if i >= 0 else None
+
 def setarray(a,b,c):
    a[b] = c
 
@@ -1212,7 +1227,8 @@ def run(layermap_file,s,r,l,p):
    skill.procedures['eval'] = eval
    skill.procedures['float'] = float
    skill.procedures['nth'] = nth
-   skill.procedures['index'] = findFunc('index')
+   skill.procedures['index'] = skill_index
+   skill.procedures['rindex'] = skill_rindex
    skill.procedures['round'] = round
    skill.procedures['int'] = int
    skill.procedures['floor'] = math.floor
@@ -1226,7 +1242,7 @@ def run(layermap_file,s,r,l,p):
    skill.procedures['errsetstring'] = nullfunc
    skill.procedures['infile'] = open
    skill.procedures['ddGetObjReadPath'] = ddGetObjReadPath
-   skill.procedures['getShellEnvVar'] = findFunc('getShellEnvVar')
+   skill.procedures['getShellEnvVar'] = lambda name: None   #a stock environment: variables unset
    skill.procedures['_gets'] = _gets
    skill.procedures['isPreSet'] = findFunc('isPreSet')
    skill.procedures['isFile'] = os.path.isfile

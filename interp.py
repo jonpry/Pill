@@ -66,7 +66,7 @@ grammar = r"""
      param_item  = param_default / identifier
      param_default = LPAR ws? (identifier/NIL) ws? (assign ws?)? RPAR
      identifier  = !((reserved ) (ws/RPAR/EQU/PLUS/MINUS/RBR/BANG/TILDA/LT/GT/DOT/LPAR)) ~r"(?:[a-zA-Z_]|\\.)(?:[a-zA-Z_0-9\?]|\\.)*"
-     reserved    = IF / ELSE / THEN / FOR / PROCEDURE / WHEN / LET / UNLESS / CASE / NIL / FOREACH / SETOF / EXISTS / TAU / RETURN / COND / WHILE / OPTIONAL / KEY / REST / AUX / PROG / LAMBDA / LIST / SETOF
+     reserved    = IF / ELSE / THEN / FOR / PROCEDURE / WHEN / LET / UNLESS / CASE / NIL / FOREACH / SETOF / EXISTS / FORALL / TAU / RETURN / COND / WHILE / OPTIONAL / KEY / REST / AUX / PROG / LAMBDA / LIST / SETOF
      list        = LPAR (listelem ws?)* RPAR
      assoc_list_elem  = identifier ws? listelem ws?
      assoc_list  = LPAR ws? NIL ws? (assoc_list_elem ws?)+ RPAR
@@ -83,10 +83,11 @@ grammar = r"""
      unless      = UNLESS LPAR ws? assign ws? stmts RPAR
      case        = CASE LPAR ws? assign ws? case_list RPAR
      exists      = EXISTS LPAR identifier ws? ororexpr ws? assign RPAR
+     forall      = FORALL LPAR identifier ws? ororexpr ws? assign RPAR
      setof       = SETOF LPAR identifier ws? ororexpr ws? assign RPAR
      foreach     = FOREACH LPAR identifier ws? assign ws? stmts RPAR
      for         = FOR LPAR identifier ws? assign ws? assign ws? stmts RPAR
-     cond        = COND LPAR (LPAR ((assign ws? stmts ws?)/TAU) RPAR)+ RPAR
+     cond        = COND LPAR (LPAR ((assign ws? stmts? ws?)/TAU) RPAR)+ RPAR
      case_list   = LPAR (list / assign) ws? stmts ws? RPAR case_list?
      proglet     = (PROG/LET) LPAR ((LPAR (let_var ws?)* RPAR)/(NIL ws?)) stmts ws? RPAR
      let_var     = (LPAR ws? identifier ws? assign ws? RPAR) / identifier
@@ -97,11 +98,11 @@ grammar = r"""
      return      = RETURN (LPAR assign? RPAR)?
      number      = ~'\d+\.?\d*' ~"[u]|e-?[0-9]+"?
      string      = '"' ~r'\\.|[^\"\\]*'* '"'
-     stmt        = procedure / proglet / if / case / when / unless / while / foreach / for  / assign / return / cond / exists / setof / assoc_list / list 
+     stmt        = procedure / proglet / if / case / when / unless / while / foreach / for  / assign / return / cond / exists / forall / setof / assoc_list / list 
      stmts       = stmt ws? stmts?
       
 
-     value      = (keyword_func/func_call2/if/when/unless/case/cond/foreach/for/while/exists/setof/identifier/number/string/NIL/TAU/proglet/lambda/lambda2/nulllist) ws?
+     value      = (keyword_func/func_call2/if/when/unless/case/cond/foreach/for/while/exists/forall/setof/identifier/number/string/NIL/TAU/proglet/lambda/lambda2/nulllist) ws?
 
  
      vexpr      = (LPAR assign RPAR) / value
@@ -166,6 +167,7 @@ grammar = r"""
      FOREACH = "foreach"
      SETOF = "setof"
      EXISTS = "exists"
+     FORALL = "forall"
      RETURN = "return"
      COND = "cond"
      WHILE = "while"
@@ -953,32 +955,47 @@ class Visitor(NodeVisitor):
 
     def visit_cond(self,node,children):
        #  COND LPAR (LPAR ((assign ws? stmts ws?)/TAU) RPAR)+ RPAR
-
+       #the value of the first clause whose test holds (its last statement,
+       #or the test's value for a clause without statements); nil if none
        def gen(ref=False,node=node,children=children):
           self.c.LOAD_CONST(None)
           ps = self.c.stack_size
-          elses = []
+          ends = []
           for e in children[2]:
              e = e[1][0]
-             print(len(e))
-             if len(e) > 2: 
+             if not isinstance(e, (list, tuple)) or len(e) < 3:
+                #(t): true
+                self.c.POP_TOP()
+                self.c.LOAD_CONST(True)
+                ends.append(self.c.JUMP_ABSOLUTE())
+                self.c.stack_size = ps
+                break
+             body = e[2]
+             if isinstance(body, (list, tuple)):
+                body = body[0] if body else None
+             if body:
                 e[0]()
                 self.coerse()
-                els = self.c.POP_JUMP_IF_FALSE()
-                self.c.LOAD_CONST(None)
-                e[2]()
+                nxt = self.c.POP_JUMP_IF_FALSE()
+                body()
+                ends.append(self.c.JUMP_ABSOLUTE())
+                nxt()
+             else:
+                e[0]()
+                self.c.DUP_TOP()
+                self.coerse()
+                nxt = self.c.POP_JUMP_IF_FALSE()
+                self.c.ROT_TWO()
                 self.c.POP_TOP()
-                elses.append(self.c.JUMP_ABSOLUTE())
-                els()
-          for e in elses:
-              e()
-          if(ps!=self.c.stack_size):
-             print(ps)
-             print(self.c.stack_size)
-             print(node.text)
-             assert(False)
+                ends.append(self.c.JUMP_ABSOLUTE())
+                nxt()
+                self.c.POP_TOP()
+          for e in ends:
+             e()
+          if self.c.stack_size is None:
+             self.c.stack_size = ps
+          if ps != self.c.stack_size:
              raise CompileError('compile error')
-      #    exit(0)
        return gen
  
 
@@ -1113,6 +1130,30 @@ class Visitor(NodeVisitor):
           self.gen_loop(children[2]()[1],children[4],pred,rtrue=False)
        return gen_exists
 
+    def visit_forall(self,node,children):
+       #FORALL LPAR identifier ws? ororexpr ws? assign RPAR
+       #forall(x l p) is !exists(x l !p): t when p holds for every element
+       def gen_forall(ref=False,node=node,children=children):
+          self.push_lambda()
+          children[6]()
+          self.coerse()
+          self.c.UNARY_NOT()
+          lam = self.pop_lambda()
+
+          def pred(node=node,children=children,lam=lam):
+             self.c.POP_TOP()
+             self.c.LOAD_FAST('#procs')
+             self.c.LOAD_CONST(lam)
+             self.c.BINARY_SUBSCR()
+             self.c.CALL_FUNCTION(0)
+
+          children[4]()
+          self.c.POP_TOP()
+          self.gen_loop(children[2]()[1],children[4],pred,rtrue=False)
+          self.coerse()
+          self.c.UNARY_NOT()
+       return gen_forall
+
     def visit_setof(self,node,children):
        #SETOF LPAR identifier ws? ororexpr ws? assign RPAR
        def gen_setof(ref=False,node=node,children=children):
@@ -1161,7 +1202,7 @@ class Visitor(NodeVisitor):
              fwd() 
              self.c.POP_TOP()
              fwd2()
-             self.c.LOAD_CONST(True)
+             self.c.LOAD_CONST(False)    #keep going: setof visits every element
 
           children[4]()
           self.pprint("Range: ")
@@ -1262,6 +1303,9 @@ class Visitor(NodeVisitor):
 
         iter_obj() #get initial value
         #self.pprint("Init: ")        
+        self.c.LOAD_GLOBAL('_seq')       #nil iterates as the empty list
+        self.c.ROT_TWO()
+        self.c.CALL_FUNCTION(1)
 
         self.c.GET_ITER()
         #self.pprint("IterObj: ")        
@@ -1801,6 +1845,9 @@ def _truth(x):
       return x['value']
    return True
 
+def _seq(x):
+   return () if x is None else x
+
 def _getprop(pair):
    #SKILL obj->name (getq): nil for a nil object or a missing property
    obj, name = pair
@@ -1820,7 +1867,15 @@ class CompileError(Exception):
    pass
 
 # bump when code generation changes: .ilc caches of another version are rebuilt
-COMPILER_VERSION = 6   # 6: obj~>name = value assigns
+COMPILER_VERSION = 9   # 6: ~> assigns; 7: loops over nil, forall; 8: cond values; 9: setof
+
+def missing(name):
+   """A placeholder for a function defined nowhere: raises when called."""
+   def f(*args, **kwargs):
+      raise NotImplementedError('SKILL function not available: %s' % name)
+   f.__name__ = name
+   f._missing = True
+   return f
 
 def load_context(heap_dump, il_files, version=COMPILER_VERSION):
    """Load a decompiled SKILL++ context: classes and method tables from a
@@ -1839,17 +1894,20 @@ def load_context(heap_dump, il_files, version=COMPILER_VERSION):
    keywords = {'if', 'when', 'unless', 'case', 'cond', 'foreach', 'for', 'while', 'prog', 'let',
                'return', 'setof', 'exists', 'lambda', 'list', 'procedure', 'forall', 'function'}
 
-   def missing(name):
-      def f(*args, **kwargs):
-         raise NotImplementedError('SKILL function not available: %s' % name)
-      f.__name__ = name
-      return f
 
    for name in (called | set(labels) | set(skillpp.generics)) - keywords:
       if name not in skill.procedures:
          skill.procedures[name] = missing(name)
    for f in skillpp.FUNCTIONS:
       skill.procedures[f.__name__] = f
+
+   #a function this context defines only replaces one already present (a
+   #builtin, or another context's) when the heap names it a global
+   #function (putd); daenerys can mislabel an anonymous function after a
+   #symbol in its header
+   globals_ = set(re.findall(r"^putd\('([^ ]+) ", open(heap_dump).read(), re.M))
+   before = {k: v for k, v in skill.procedures.items()
+             if not getattr(v, '_missing', False)}
 
    n = 0
    failed = load_context.failed = []
@@ -1861,6 +1919,12 @@ def load_context(heap_dump, il_files, version=COMPILER_VERSION):
          n += 1
       except Exception as e:
          failed.append((f, '%s: %s' % (type(e).__name__, e)))
+   for k, v in before.items():
+      if k not in globals_ and skill.procedures.get(k) is not v:
+         skill.procedures[k] = v
+   for k, v in skillpp.defines.items():     #the runtime's own bindings win
+      if k not in skill.variables:
+         skill.variables[k] = v
    skillpp.install(skill.procedures, skill.variables)
    return n
 
