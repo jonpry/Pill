@@ -682,7 +682,12 @@ class Code(object):
             parent.makecells(self.co_freevars)
 
         self.co_code.argcount = self.co_argcount;
-        self.co_code.argnames = self.co_varnames[:self.co_argcount];
+        nextra = ((self.co_flags & CO_VARARGS)==CO_VARARGS) + ((self.co_flags & CO_VARKEYWORDS)==CO_VARKEYWORDS)
+        self.co_code.argnames = self.co_varnames[:self.co_argcount + nextra];
+        if self.co_flags & CO_VARARGS:
+            self.co_code.flags |= bytecode.CompilerFlags.VARARGS
+        if self.co_flags & CO_VARKEYWORDS:
+            self.co_code.flags |= bytecode.CompilerFlags.VARKEYWORDS
         self.co_code.name = self.co_name;
         self.co_code.filename = self.co_filename;
         for e in self.co_code:

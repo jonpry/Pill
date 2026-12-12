@@ -201,6 +201,88 @@ def cddddr(l):
 def yCoord(l):
    return l[1]
 
+_datum_cache = {}
+
+def read_datum(text):
+   """Read quoted SKILL data ('(a "b" 1 (c)), 'sym, '"str", '1.5) as Python
+   values: lists, str for symbols and strings, numbers, None for nil, True
+   for t. Cached per text: a quoted constant is one shared object."""
+   if text in _datum_cache:
+      return _datum_cache[text]
+   pos = 0
+   n = len(text)
+
+   def skip():
+      nonlocal pos
+      while pos < n and text[pos].isspace():
+         pos += 1
+
+   def atom():
+      nonlocal pos
+      out = []
+      while pos < n and not text[pos].isspace() and text[pos] not in '()"':
+         if text[pos] == '\\' and pos + 1 < n:
+            pos += 1
+         out.append(text[pos])
+         pos += 1
+      a = ''.join(out)
+      if a == 'nil':
+         return None
+      if a == 't':
+         return True
+      try:
+         return int(a)
+      except ValueError:
+         pass
+      try:
+         return float(a)
+      except ValueError:
+         return a
+
+   def datum():
+      nonlocal pos
+      skip()
+      if pos >= n:
+         raise ValueError('unexpected end of quoted data')
+      c = text[pos]
+      if c == '(':
+         pos += 1
+         items = []
+         while True:
+            skip()
+            if pos >= n:
+               raise ValueError('unbalanced quoted list')
+            if text[pos] == ')':
+               pos += 1
+               return items
+            if text[pos] == '.' and pos + 1 < n and text[pos+1].isspace():
+               pos += 1                     # dotted pair: keep it as a list
+               continue
+            items.append(datum())
+      if c == '"':
+         pos += 1
+         out = []
+         while pos < n and text[pos] != '"':
+            if text[pos] == '\\' and pos + 1 < n:
+               pos += 1
+               out.append({'n': '\n', 't': '\t'}.get(text[pos], text[pos]))
+            else:
+               out.append(text[pos])
+            pos += 1
+         pos += 1
+         return ''.join(out)
+      if c == "'":
+         pos += 1
+         return datum()
+      return atom()
+
+   v = datum()
+   skip()
+   if pos != n:
+      raise ValueError('trailing text in quoted data')
+   _datum_cache[text] = v
+   return v
+
 def evalstring(s):
    print("eval: " + s)
    v = interp(s)

@@ -39,7 +39,7 @@ from types import FunctionType
 from functools import wraps
 from parsimonious.grammar import Grammar, Literal
 from parsimonious.nodes import NodeVisitor, Node
-from assembler.assembler import Code, Compare, dump
+from assembler.assembler import Code, Compare, dump, CO_VARARGS, CO_VARKEYWORDS
 from dis import dis
 from runtime import getsqg, setsqg
 import props
@@ -390,6 +390,20 @@ class Visitor(NodeVisitor):
        def gen_quoteexpr(ref=False,children=children,node=node):
           if not isinstance(children[0],list):
             return children[0](ref=ref)
+
+          #quoted data: read it as data (lists, symbols, strings, numbers)
+          #instead of evaluating it as code
+          text = node.text.strip()[1:].strip()
+          try:
+            runtime.read_datum(text)
+          except Exception:
+            text = None
+          if text is not None:
+            self.c.LOAD_GLOBAL('runtime')
+            self.c.LOAD_ATTR('read_datum')
+            self.c.LOAD_CONST(text)
+            self.c.CALL_FUNCTION(1)
+            return
 
           self.c.LOAD_GLOBAL('Lazy')
           self.c.LOAD_CONST(node.text[1:])
@@ -1353,6 +1367,50 @@ class Visitor(NodeVisitor):
        self.c.LOAD_CONST("\n")
        self.c.PRINT_EXPR()
 
+    def bind_params(self, required, spec):
+       ##bound = bindArgs(args, kwargs, required, optional, key, rest)
+       opt = tuple(n for k, n, g in spec if k == '@optional')
+       key = tuple(n for k, n, g in spec if k == '@key')
+       rest = [n for k, n, g in spec if k == '@rest']
+       self.c.LOAD_GLOBAL('bindArgs')
+       self.c.LOAD_FAST('#args')
+       self.c.LOAD_FAST('#kwargs')
+       self.c.LOAD_CONST(tuple(required))
+       self.c.LOAD_CONST(opt)
+       self.c.LOAD_CONST(key)
+       self.c.LOAD_CONST(rest[0] if rest else None)
+       self.c.CALL_FUNCTION(6)
+       self.c.STORE_FAST('#bound')
+
+       def store(name):
+          self.c.LOAD_FAST('#vars')
+          self.c.LOAD_CONST(name)
+          self.c.STORE_SUBSCR()
+
+       #in order, so defaults can refer to earlier parameters
+       for kind, name, gen in [('', n, None) for n in required] + list(spec):
+          if gen is None or kind in ('@rest', '@aux'):
+             self.c.LOAD_FAST('#bound')
+             self.c.LOAD_ATTR('get')
+             self.c.LOAD_CONST(name)
+             self.c.CALL_FUNCTION(1)
+             store(name)
+             continue
+          #value if supplied, else the default (evaluated now)
+          self.c.LOAD_CONST(name)
+          self.c.LOAD_FAST('#bound')
+          self.c.COMPARE_OP("in")
+          has = self.c.POP_JUMP_IF_TRUE()
+          gen()
+          store(name)
+          done = self.c.JUMP_FORWARD()
+          has()
+          self.c.LOAD_FAST('#bound')
+          self.c.LOAD_CONST(name)
+          self.c.BINARY_SUBSCR()
+          store(name)
+          done()
+
     def prolog(self):
        self.c.LOAD_GLOBAL('skill')
        self.c.LOAD_ATTR('procedures')
@@ -1389,6 +1447,36 @@ class Visitor(NodeVisitor):
 
        return name
 
+    #Parameter specs (@optional/@key/@rest/@aux): visitors return
+    #(kind, name, default generator or None) triples
+    def visit_param_kw(self,node,children):
+       return node.text.strip().lstrip('\\')
+
+    def visit_param_default(self,node,children):
+       #LPAR ws? (identifier/NIL) ws? (assign ws?)? RPAR
+       name = node.children[2].text.strip()
+       gen = children[4][0][0] if children[4] else None
+       return (name, gen)
+
+    def visit_param_item(self,node,children):
+       c = children[0]
+       if isinstance(c, tuple):
+          return c
+       return (c()[1], None)
+
+    def visit_param_spec(self,node,children):
+       #(param_kw ws? (param_item ws?)*)+
+       spec = []
+       for group in children:
+          kind = group[0]
+          for item in group[2] or []:
+             name, gen = item[0]
+             spec.append((kind, name, gen))
+       return spec
+
+    def visit_old_optional(self,node,children):
+       return []
+
     def visit_procedure(self,node,children): 
         # PROCEDURE LPAR ws? identifier LPAR ws? (identifier ws?)* RPAR ws? stmts RPAR
         # PROCEDURE LPAR ws? identifier LPAR ws? (identifier ws?)* string? ws? (OPTIONAL ws? (identifier ws?)*)? RPAR ws? stmts RPAR
@@ -1411,10 +1499,24 @@ class Visitor(NodeVisitor):
 
            self.locals.append([])
 
-           for e in children[8] or []:     #None when there are no parameters
-              self.locals[-1].append(e[0]()[1])
-              self.c.co_argcount += 1
-              self.c.co_varnames.append(e[0]()[1])
+           required = [e[0]()[1] for e in children[8] or []]   #None when there are no parameters
+           #(param_spec/old_optional)? arrives wrapped in lists: unwrap to the triples
+           spec = children[11] or []
+           while isinstance(spec, list) and len(spec) == 1 and isinstance(spec[0], list):
+              spec = spec[0]
+           if not (isinstance(spec, list) and all(isinstance(x, tuple) and len(x) == 3 for x in spec)):
+              spec = []
+
+           if not spec:
+              for name in required:
+                 self.locals[-1].append(name)
+                 self.c.co_argcount += 1
+                 self.c.co_varnames.append(name)
+           else:
+              #@optional/@key/@rest: take (*args, **kwargs) and bind below
+              self.c.co_varnames += ['#args', '#kwargs']
+              self.c.co_flags |= CO_VARARGS | CO_VARKEYWORDS
+              self.locals[-1] += required + [n for k, n, g in spec]
 
            self.prolog()
 
@@ -1426,12 +1528,15 @@ class Visitor(NodeVisitor):
            self.c.CALL_FUNCTION(1)
            self.c.POP_TOP()
         
-           #load arguments
-           for e in self.locals[-1]:              
-              self.c.LOAD_FAST(e)
-              self.c.LOAD_FAST("#vars")
-              self.c.LOAD_CONST(e)
-              self.c.STORE_SUBSCR()
+           if not spec:
+              #load arguments
+              for e in self.locals[-1]:              
+                 self.c.LOAD_FAST(e)
+                 self.c.LOAD_FAST("#vars")
+                 self.c.LOAD_CONST(e)
+                 self.c.STORE_SUBSCR()
+           else:
+              self.bind_params(required, spec)
 
 
            self.c.LOAD_CONST(None) #Nil is default return value
@@ -1533,6 +1638,25 @@ def run(s,filename="eval",code=False):
 def load(f):
    return run(open(f,"r").read().split("#####")[0],f,True) 
 
+
+def bindArgs(args, kwargs, required, optional, key, rest):
+   """Values supplied for a SKILL procedure's parameters: {name: value}.
+   Parameters not supplied are absent (so their defaults apply), except
+   required ones (nil) and @rest (the remaining positional arguments)."""
+   out = {}
+   for i, n in enumerate(required):
+      out[n] = args[i] if i < len(args) else None
+   i = len(required)
+   for n in optional:
+      if i < len(args):
+         out[n] = args[i]
+      i += 1
+   for n in key:
+      if n in kwargs:
+         out[n] = kwargs[n]
+   if rest:
+      out[rest] = list(args[i:])
+   return out
 
 def PushVars(l):
    for e in l:
