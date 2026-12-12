@@ -70,8 +70,8 @@ grammar = r"""
      list        = LPAR (listelem ws?)* RPAR
      assoc_list_elem  = identifier ws? listelem ws?
      assoc_list  = LPAR ws? NIL ws? (assoc_list_elem ws?)+ RPAR
-     keyword_func= LPAR func_name ws? ((Q identifier ws?)? tuple ws?)+ RPAR
-     func_call2  = func_name LPAR ws? ((Q identifier ws?)? tuple ws?)+ RPAR
+     keyword_func= LPAR func_name ws? ((Q identifier ws?)? tuple ws?)* RPAR
+     func_call2  = func_name LPAR ws? ((Q identifier ws?)? tuple ws?)* RPAR
  
      func_name   = "fixp" / "bar" / "bam"
      listelem    = assign/assoc_list/list  
@@ -88,7 +88,8 @@ grammar = r"""
      for         = FOR LPAR identifier ws? assign ws? assign ws? stmts RPAR
      cond        = COND LPAR (LPAR ((assign ws? stmts ws?)/TAU) RPAR)+ RPAR
      case_list   = LPAR (list / assign) ws? stmts ws? RPAR case_list?
-     proglet     = (PROG/LET) LPAR ((LPAR (identifier ws?)* RPAR)/(NIL ws?)) stmts ws? RPAR
+     proglet     = (PROG/LET) LPAR ((LPAR (let_var ws?)* RPAR)/(NIL ws?)) stmts ws? RPAR
+     let_var     = (LPAR ws? identifier ws? assign ws? RPAR) / identifier
      lambda      = LAMBDA ws LPAR (identifier ws?)* RPAR ws? stmt ws? 
      lambda2     = LAMBDA LPAR ws? LPAR (identifier ws?)* RPAR ws? stmt ws? RPAR
      nulllist    = LIST ws?
@@ -646,6 +647,16 @@ class Visitor(NodeVisitor):
        for i in range(self.c.stack_size-1):
           self.c.ROT_TWO()
           self.c.POP_TOP()
+       #leave the prog/let scopes opened inside this procedure (innermost
+       #first): the jump skips their PopVars
+       base = self.scope_base[-1] if getattr(self, 'scope_base', None) else 0
+       for scope in reversed(self.locals[base+1:]):
+          self.c.LOAD_GLOBAL('PopVars')
+          for e in scope:
+             self.c.LOAD_CONST(e)
+          self.c.BUILD_LIST(len(scope))
+          self.c.CALL_FUNCTION(1)
+          self.c.POP_TOP()
        self.returns.append(self.c.JUMP_ABSOLUTE())
 
 
@@ -720,7 +731,7 @@ class Visitor(NodeVisitor):
           keywords = []
           positional = []
 
-          for e in children[3]:
+          for e in children[3] or []:      #None for a call without arguments
              if e[0]:
                 keywords.append((e[0][0][1]()[1],e[1]))
              else:
@@ -759,15 +770,30 @@ class Visitor(NodeVisitor):
        print("visit func call 2: " + str(children[0]()))
        return self.kwfunc(0,node,children)
 
+    def visit_let_var(self,node,children):
+       #let_var = (LPAR ws? identifier ws? assign ws? RPAR) / identifier
+       c = children[0]
+       if isinstance(c, list):
+          return (c[2]()[1], c[4])
+       return (c()[1], None)
+
     def visit_proglet(self,node,children):
        # (PROG/LET) LPAR ((LPAR (identifier ws?)* RPAR)/NIL) stmts ws? RPAR
 
        def gen_proglet(ref=False,node=node,children=children):
-          self.locals.append([])
-
+          names, inits = [], []
           if children[2][0][1]:
              for e in children[2][0][1]:
-                self.locals[-1].append(e[0]()[1])
+                name, init = e[0]
+                names.append(name)
+                if init:
+                   inits.append((name, init))
+
+          #(var init): evaluate the initial values in the enclosing scope
+          for name, init in inits:
+             init()
+
+          self.locals.append(names)
 
           #init and push var
           self.c.LOAD_GLOBAL('PushVars')
@@ -777,6 +803,11 @@ class Visitor(NodeVisitor):
           self.c.CALL_FUNCTION(1)
           self.c.POP_TOP()  
 
+          for name, init in reversed(inits):
+             self.c.LOAD_FAST('#vars')
+             self.c.LOAD_CONST(name)
+             self.c.STORE_SUBSCR()
+
           #print "l: " + str(len(self.locals[-1]))
           #print self.c.stack_size
 
@@ -785,18 +816,19 @@ class Visitor(NodeVisitor):
           #TODO: returns should point here but need a stack of stack target sizes first 
           #restore var
           try:
+             #one PopVars call with all the prog's locals, then leave the scope
              self.c.LOAD_GLOBAL('PopVars')
              for e in self.locals[-1]:
                 self.c.LOAD_CONST(e)
-                self.c.BUILD_LIST(len(self.locals[-1]))
-                self.c.CALL_FUNCTION(1)
-                self.c.POP_TOP()
-                self.locals = self.locals[:-1] 
+             self.c.BUILD_LIST(len(self.locals[-1]))
+             self.c.CALL_FUNCTION(1)
+             self.c.POP_TOP()
           except AssertionError as e:
               print(str(e))
               print(traceback.format_exc(limit=5))
               print(node.text)
               print("possible dead code")
+          self.locals = self.locals[:-1]
        return gen_proglet
 
     def visit_let(self,node,children):
@@ -1498,6 +1530,9 @@ class Visitor(NodeVisitor):
            self.c.co_name = proc
 
            self.locals.append([])
+           if not hasattr(self, 'scope_base'):
+              self.scope_base = []
+           self.scope_base.append(len(self.locals)-1)
 
            required = [e[0]()[1] for e in children[8] or []]   #None when there are no parameters
            #(param_spec/old_optional)? arrives wrapped in lists: unwrap to the triples
@@ -1556,6 +1591,7 @@ class Visitor(NodeVisitor):
            self.c.POP_TOP()
 
            self.locals = self.locals[:-1]  
+           self.scope_base.pop()
  
            #print "ssr: " + str(self.c.stack_size)
 
@@ -1761,6 +1797,42 @@ def load_tech(path):
    #use the tech file's database unit as the layout grid
    runtime.set_dbu(1.0 / tf.dbu)
    return tf
+
+def load_context(heap_dump, il_files, version=1):
+   """Load a decompiled SKILL++ context: classes and method tables from a
+   ctxheap.py dump, function bodies from daenerys .il files (named
+   label@index.il). Functions called but defined nowhere get placeholders
+   that raise when called, naming the missing function."""
+   import os, skillpp
+   skillpp.load_heap_dump(heap_dump, runtime.read_datum)
+
+   labels = {os.path.basename(f).split('@')[0]: f for f in il_files}
+   called = set()
+   for f in il_files:
+      called |= set(re.findall(r'(?<![\w\\])([A-Za-z_][A-Za-z_0-9?]*)\(', open(f).read()))
+   keywords = {'if', 'when', 'unless', 'case', 'cond', 'foreach', 'for', 'while', 'prog', 'let',
+               'return', 'setof', 'exists', 'lambda', 'list', 'procedure', 'forall', 'function'}
+
+   def missing(name):
+      def f(*args, **kwargs):
+         raise NotImplementedError('SKILL function not available: %s' % name)
+      f.__name__ = name
+      return f
+
+   for name in (called | set(labels) | set(skillpp.generics)) - keywords:
+      if name not in skill.procedures:
+         skill.procedures[name] = missing(name)
+   for f in skillpp.FUNCTIONS:
+      skill.procedures[f.__name__] = f
+
+   n = 0
+   for label, f in sorted(labels.items()):
+      if label in skillpp.generics:
+         continue                 # generic function stubs: the dispatcher replaces them
+      cload(f, version)
+      n += 1
+   skillpp.install(skill.procedures, skill.variables)
+   return n
 
 def cload(code,version):
    compiled = code.split(".")[0] + ".ilc"

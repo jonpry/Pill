@@ -255,7 +255,7 @@ void postfactor(SList *l){
 }
 
 void callablefix(SList *l){
-    if(l->m_atom == "isCallable" && l->m_list.size() == 1){
+    if(l->m_atom == "isCallable" && l->m_list.size() == 1 && l->m_list[0]->m_atom.rfind("'",0) != 0){
         l->m_list[0]->m_atom = "'" + l->m_list[0]->m_atom;
     }
     for(auto it=l->m_list.begin(); it!=l->m_list.end(); it++)

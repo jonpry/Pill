@@ -115,7 +115,7 @@ class SList {
            print_token(m_atom,this);
      }else
         print_token(" ",this);
-     if(m_list.size() || m_forceparen)
+     if(m_list.size() || m_forceparen || m_funccall)
         print_token("(",this,m_noparen);
      else 
         if(!m_atom.size()){
@@ -137,7 +137,7 @@ class SList {
      }
      if(stack)
         stack->erase(this);
-     if(m_list.size() || m_forceparen)
+     if(m_list.size() || m_forceparen || m_funccall)
         print_token(")",this,m_noparen);
    }
 

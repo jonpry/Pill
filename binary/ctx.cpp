@@ -196,6 +196,36 @@ const char* atoms[]= {"dummy", "dummy" , "dummy" , "call" ,
 
 SList* print_obj(uint64_t old_adr);
 
+//obj->"slot": the compiled property access keeps the slot name as a string
+//literal; SKILL's -> and ~> take a symbol
+void unquote_prop_names(SList *l, int depth=0){
+   if(!l || depth > 400) return;
+   if((l->m_atom == "getq" || l->m_atom == "getSGq" || l->m_atom == "putpropq") && l->m_list.size() >= 2){
+      //before the transforms the label comes first: getq("slot" obj)
+      for(int i = 0; i < 2; i++){
+         SList *c = l->m_list[i];
+         if(!c || c->m_list.size()) continue;
+         string &a = c->m_atom;
+         if(a.size() >= 3 && a[0] == '"' && a.back() == '"' &&
+            a.substr(1, a.size()-2).find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") == string::npos)
+            a = a.substr(1, a.size()-2);
+      }
+   }
+   for(auto c : l->m_list) unquote_prop_names(c, depth+1);
+}
+
+//quote(x) where x is already a quoted atom (a LoadLiteral symbol): drop the
+//outer quote so it doesn't print as ''x
+void collapse_double_quote(SList *l, int depth=0){
+   if(!l || depth > 400) return;
+   for(auto &c : l->m_list){
+      if(c && c->m_atom == "quote" && c->m_list.size() == 1 && c->m_list[0] &&
+         !c->m_list[0]->m_list.size() && c->m_list[0]->m_atom.rfind("'",0) == 0)
+         c = c->m_list[0];
+      collapse_double_quote(c, depth+1);
+   }
+}
+
 //The decoder's own placeholder atoms are dummy_<n>_<n>; blank those, but not
 //real names that happen to start with dummy_ (e.g. dummy_poly_box)
 void blank_internal_dummies(SList *l, int depth=0){
@@ -929,7 +959,16 @@ SList* printins(uint64_t *pofst, vector<SList*> &stack,bool force_sym=false, int
     }else if(type == 0x1d || type == 0x3){
         iprintf(indent+1,"Load pcrel: type: 0x%X u8: 0x%X code: 0x%X u32: 0x%X @0x%lX\n",type,u8, code, u32, (*pofst-arytab)/8); 
         uint64_t lofst = *pofst+((int32_t)u32)*8;
+        uint64_t lit = *(uint64_t*)&buf[lofst];
         ret = printins(&lofst,tstack,true,indent+1);
+        //LoadLiteral (type 3) of a symbol is a quoted symbol; type 0x1d
+        //(RefSGlobalVar/Func) references a global by name and stays bare
+        if(type == 0x3 && ret && lit && !(lit & 1) && pgmap.count(PAGE(lit & ~0x7ul)) &&
+           typmap[PAGE(lit & ~0x7ul)] == SYM_TYPE && ret->m_atom.size() &&
+           ret->m_atom != "t" && ret->m_atom != "nil" && ret->m_atom[0] != '?'){
+           ret = new SList(ret->m_ofst, "'" + escape(ret->m_atom));
+           ret->m_escape = false;
+        }
         if(do_push)
            stack.push_back(ret);
         goto done;
@@ -972,7 +1011,13 @@ SList* printins(uint64_t *pofst, vector<SList*> &stack,bool force_sym=false, int
 
         iprintf(indent+1,"SCall: 0x%X 0x%X 0x%X 0x%X %s\n",type,u8, code, u32, stack.back()->m_atom.c_str());
 
-        ret=new SList(*pofst,stack.back()->m_atom,&args);
+        {
+           //a closure called directly (e.g. TailICall) is named function(label)
+           string fname = stack.back()->m_atom;
+           if(fname.rfind("function(",0) == 0 && fname.back() == ')')
+              fname = fname.substr(9, fname.size()-10);
+           ret=new SList(*pofst,fname,&args);
+        }
         ret->m_funccall=true;
 
         stack.pop_back();
@@ -1290,6 +1335,7 @@ void dump_func(uint64_t ofst, Func func, string single_func){
    print_reset(0);
    proc->print();
 
+   unquote_prop_names(proc);
    rename("notp","!",proc);
    rename("addp","+",proc);
    rename("subp","-",proc);
@@ -1343,6 +1389,7 @@ void dump_func(uint64_t ofst, Func func, string single_func){
 
    callablefix(proc);
 
+   collapse_double_quote(proc);
    mov_inside_front("quote",proc);
    rename("quote","'",proc,[](SList*t) {t->m_noparen=true;});
 

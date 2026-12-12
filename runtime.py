@@ -103,7 +103,7 @@ def boundp(e):
 def greaterp(a,b):
    return a > b
 
-def makeTable(name,default):
+def makeTable(name,default=None):
    return tools.SkillTable(name,default)
 
 def mod(a,b):

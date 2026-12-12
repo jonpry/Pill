@@ -1,0 +1,272 @@
+#Copyright (C) 2026 Jon Pry
+#
+#This file is part of Pill.
+#
+#Pill is free software: you can redistribute it and/or modify
+#it under the terms of the GNU General Public License as published by
+#the Free Software Foundation, either version 2 of the License, or
+#(at your option) any later version.
+
+"""SKILL++ object system for Pill: classes, instances, generic functions.
+
+Classes and method tables come from a context heap dump (binary/ctxheap.py),
+method bodies from decompiled functions (daenerys). Instances and class
+objects are dict-like, so SKILL's obj->slot and obj->slot = v (compiled by
+Pill to subscripts) work on them.
+
+Dispatch is on the class of the first argument along its precedence list,
+then t. callNextMethod/nextMethodp use a stack of dispatch frames.
+"""
+
+import re
+
+classes = {}            # name -> SkillClass
+generics = {}           # name -> {specializer: procedure name}
+_frames = []            # dispatch frames: (generic, remaining procedure names, args, kwargs)
+_procs = None           # skill.procedures, set by install()
+
+
+class SkillClass:
+    def __init__(self, name, supers=(), slots=()):
+        self.name = name
+        self.supers = list(supers)          # precedence order, without self and t
+        self.slots = list(slots)
+        self.data = {}                      # class-level slots (self->__class__->x)
+
+    @property
+    def cpl(self):
+        return [self.name] + self.supers
+
+    def __getitem__(self, key):
+        if key == 'name':
+            return self.name
+        return self.data.get(key)
+
+    def __setitem__(self, key, value):
+        self.data[key] = value
+
+    def __repr__(self):
+        return '<class %s>' % self.name
+
+
+class SkillObject:
+    def __init__(self, cls):
+        object.__setattr__(self, '_cls', cls)
+        object.__setattr__(self, '_slots', {s: None for s in cls.slots})
+
+    def __getitem__(self, key):
+        if key == '__class__':
+            return self._cls
+        return self._slots.get(key)
+
+    def __setitem__(self, key, value):
+        if key == '__class__':
+            object.__setattr__(self, '_cls', value)
+        else:
+            self._slots[key] = value
+
+    def __contains__(self, key):
+        return key in self._slots
+
+    def __repr__(self):
+        return '<%s instance>' % self._cls.name
+
+
+def _name(x):
+    """A class or generic given as symbol (str), class, or None."""
+    if isinstance(x, SkillClass):
+        return x.name
+    return x
+
+
+def class_of(x):
+    if isinstance(x, SkillObject):
+        return x._cls
+    return None
+
+
+def cpl_of(x):
+    """Precedence list used to dispatch on x."""
+    c = class_of(x)
+    if c is not None:
+        return c.cpl + ['t']
+    if isinstance(x, SkillClass):
+        return ['class', 'standardObject', 't']
+    if x is None:
+        return ['null', 'symbol', 'list', 't']
+    if isinstance(x, bool):
+        return ['symbol', 't']
+    if isinstance(x, int):
+        return ['fixnum', 'number', 't']
+    if isinstance(x, float):
+        return ['flonum', 'number', 't']
+    if isinstance(x, str):
+        return ['string', 'symbol', 't']
+    if isinstance(x, (list, tuple)):
+        return ['list', 't']
+    return ['t']
+
+
+def applicable(generic, cpl):
+    table = generics.get(generic, {})
+    return [table[c] for c in cpl if c in table]
+
+
+def _call(generic, methods, args, kwargs):
+    if not methods:
+        raise RuntimeError('no applicable method for %s on %r' % (generic, args[:1]))
+    _frames.append((generic, methods[1:], args, kwargs))
+    try:
+        return _procs[methods[0]](*args, **kwargs)
+    finally:
+        _frames.pop()
+
+
+def dispatch(generic, args, kwargs):
+    if not args:
+        raise RuntimeError('generic %s called without arguments' % generic)
+    return _call(generic, applicable(generic, cpl_of(args[0])), list(args), kwargs)
+
+
+def make_generic(name):
+    def generic(*args, **kwargs):
+        return dispatch(name, args, kwargs)
+    generic.__name__ = name
+    return generic
+
+
+# ---- SKILL++ functions ------------------------------------------------------
+
+def callNextMethod(*args, **kwargs):
+    if not _frames:
+        raise RuntimeError('callNextMethod outside a method')
+    generic, rest, fargs, fkwargs = _frames[-1]
+    if not args and not kwargs:
+        args, kwargs = fargs, fkwargs
+    return _call(generic, rest, list(args), kwargs)
+
+
+def nextMethodp(*args):
+    return bool(_frames and _frames[-1][1])
+
+
+def findClass(name):
+    return classes.get(_name(name))
+
+
+def classOf(x):
+    return class_of(x)
+
+
+def className(c):
+    return c.name if isinstance(c, SkillClass) else None
+
+
+def allocateInstance(cls):
+    c = cls if isinstance(cls, SkillClass) else classes[_name(cls)]
+    return SkillObject(c)
+
+
+on_make = []            # hooks called with each new instance (before initializeInstance)
+
+
+def makeInstance(cls, **initargs):
+    obj = allocateInstance(cls)
+    for hook in on_make:
+        hook(obj)
+    for k, v in initargs.items():
+        obj[k] = v
+    if 'initializeInstance' in generics:
+        dispatch('initializeInstance', [obj], initargs)
+    return obj
+
+
+def callAs(cls, generic, *args, **kwargs):
+    """Call generic's method as if args[0] were an instance of cls."""
+    c = cls if isinstance(cls, SkillClass) else classes.get(_name(cls))
+    cpl = (c.cpl if c else [_name(cls)]) + ['t']
+    return _call(_name(generic), applicable(_name(generic), cpl), list(args), kwargs)
+
+
+def isCallable(name):
+    return _name(name) in _procs and _procs[_name(name)] is not None
+
+
+def apply(fn, args):
+    f = _procs[fn] if isinstance(fn, str) else fn
+    return f(*(args or []))
+
+
+def Hasattr(obj, name):
+    if isinstance(obj, SkillObject):
+        return name in obj._slots and obj._slots[name] is not None
+    if isinstance(obj, SkillClass):
+        return name in obj.data
+    return False
+
+
+def Setattr(obj, name, value):
+    obj[name] = value
+    return value
+
+
+def Getattr(obj, name):
+    return obj[name]
+
+
+FUNCTIONS = [callNextMethod, nextMethodp, findClass, classOf, className, allocateInstance,
+             makeInstance, callAs, isCallable, apply, Hasattr, Setattr, Getattr]
+
+
+# ---- loading ----------------------------------------------------------------
+
+def load_heap_dump(path, read_datum):
+    """Read ctxClasses and ctxMethods from a ctxheap.py dump."""
+    text = open(path).read()
+
+    def quoted(var):
+        m = re.search(r"^%s = '" % var, text, re.M)
+        start = m.end()
+        depth, i = 0, start
+        while True:                      # find the end of the quoted list
+            ch = text[i]
+            if ch == '"':
+                i += 1
+                while text[i] != '"':
+                    i += 2 if text[i] == '\\' else 1
+            elif ch == '(':
+                depth += 1
+            elif ch == ')':
+                depth -= 1
+                if depth == 0:
+                    return read_datum(text[start:i + 1])
+            i += 1
+
+    for entry in quoted('ctxClasses') or []:
+        name, supers, slots = entry[0], entry[1] or [], entry[2] or []
+        classes[name] = SkillClass(name, supers, [s[0] for s in slots if s])
+    for entry in quoted('ctxMethods') or []:
+        gen, methods = entry[0], entry[1:]
+        table = generics.setdefault(gen, {})
+        for spec, label in methods:
+            if isinstance(spec, str):
+                table[spec] = label.split('@')[0]
+    # base classes that live in Virtuoso, not in the context
+    for c in list(classes.values()):
+        for s in c.supers:
+            if s not in classes:
+                classes[s] = SkillClass(s, [x for x in c.supers[c.supers.index(s) + 1:]])
+
+
+def install(procedures, variables=None):
+    """Install the SKILL++ functions and a dispatcher for every generic;
+    class objects become global variables named after their class."""
+    global _procs
+    _procs = procedures
+    if variables is not None:
+        for name, c in classes.items():
+            variables.setdefault(name, c)
+    for f in FUNCTIONS:
+        procedures[f.__name__] = f
+    for g in generics:
+        procedures[g] = make_generic(g)
