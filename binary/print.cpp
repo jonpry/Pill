@@ -85,7 +85,9 @@ void print_token(string s, SList *t, bool dont_print){
       newline=true;
    }
 
-   int lefts = countSubstring(s,"(");
+   //only a bare "(" opens a group: atoms such as '(a b) or function(f)
+   //contain balanced parens and are printed as ordinary tokens
+   int lefts = lpar ? 1 : 0;
    if(lefts){
      indent+=lefts;
      since_open=0;

@@ -194,6 +194,104 @@ const char* atoms[]= {"dummy", "dummy" , "dummy" , "call" ,
 
                      "sexists" , "scompile" , "compilein"};
 
+SList* print_obj(uint64_t old_adr);
+
+//The decoder's own placeholder atoms are dummy_<n>_<n>; blank those, but not
+//real names that happen to start with dummy_ (e.g. dummy_poly_box)
+void blank_internal_dummies(SList *l, int depth=0){
+   if(!l || depth > 400) return;
+   const string &a = l->m_atom;
+   if(a.rfind("dummy_",0) == 0 && a.size() > 6 &&
+      a.find_first_not_of("0123456789_", 6) == string::npos){
+      l->m_atom = "";
+      l->m_forcebreak = true;
+   }
+   for(auto c : l->m_list) blank_internal_dummies(c, depth+1);
+}
+
+//The prog prologue decodes as prog(nil) with the body as following
+//siblings: fold the rest of the block into the prog, and declare the
+//unnamed locals (var_0_N) it uses
+void collect_locals(SList *l, set<string> &out, int depth=0){
+   if(!l || depth > 400) return;
+   if(l->m_atom.rfind("var_0_",0) == 0 && !l->m_list.size()) out.insert(l->m_atom);
+   for(auto a : l->m_list) collect_locals(a, out, depth+1);
+}
+void fold_prog(SList *l, int depth=0){
+   if(!l || depth > 200) return;
+   for(size_t i=0; i < l->m_list.size(); i++){
+      SList *c = l->m_list[i];
+      SList *v0 = (c && c->m_list.size() == 1) ? c->m_list[0] : 0;
+      if(c && c->m_atom == "prog" && v0 && !v0->m_list.size() &&
+         (v0->m_atom == "nil" || v0->m_atom == "" || v0->m_atom == "syms")){
+         vector<SList*> body(l->m_list.begin()+i+1, l->m_list.end());
+         l->m_list.resize(i+1);
+         set<string> locals;
+         for(auto b : body) collect_locals(b, locals);
+         if(locals.size()){
+            vector<SList*> lv;
+            for(auto &n : locals) lv.push_back(new SList(0, n));
+            c->m_list[0] = new SList(0, "", &lv);
+         }
+         for(auto b : body) c->m_list.push_back(b);
+         if(body.empty()) c->m_list.push_back(new SList(0,"nil"));
+         break;
+      }
+   }
+   for(auto a : l->m_list) fold_prog(a, depth+1);
+}
+
+//In a call's arguments, a ?symbol in the value position after a keyword is
+//data (e.g. ?right_enc ?right_enc): quote it so it isn't read as a keyword
+void quote_keyword_values(SList *l, int depth=0){
+   if(!l || depth > 200) return;
+   bool expecting_value = false;
+   for(auto a : l->m_list){
+      if(!a) continue;
+      bool leaf_kw = !a->m_list.size() && a->m_atom.size() > 1 && a->m_atom[0] == '?';
+      if(expecting_value){
+         if(leaf_kw)
+            a->m_atom = "'\\" + a->m_atom;     //'\?name
+         expecting_value = false;
+      } else if(leaf_kw)
+         expecting_value = true;
+   }
+   for(auto a : l->m_list)
+      quote_keyword_values(a, depth+1);
+}
+
+//SKILL text for a quoted datum (list, symbol, string, number, ...)
+string quoted_text(uint64_t w, int depth){
+   if(!w)
+      return "nil";
+   uint64_t a = w & ~0x7ul;
+   if(pgmap.find(PAGE(a)) == pgmap.end()){
+      if((w & 1) && (w >> 40) == 0)
+         return to_string(((int64_t)w) >> 1);     //fixnum immediate
+      return "#<core>";
+   }
+   if(typmap[PAGE(a)] != LIST_TYPE){
+      SList *o = print_obj(w);
+      return o->m_escape ? escape(o->m_atom) : o->m_atom;
+   }
+   if(depth > 64)
+      return "(...)";
+   string out = "(";
+   int n = 0;
+   while(w && n++ < 100000){
+      a = w & ~0x7ul;
+      if(pgmap.find(PAGE(a)) == pgmap.end() || typmap[PAGE(a)] != LIST_TYPE){
+         out += " . " + quoted_text(w, depth+1);
+         break;
+      }
+      uint8_t *o = (uint8_t*)(pgmap[PAGE(a)] + OFS(a));
+      if(out.size() > 1) out += " ";
+      out += quoted_text(*(uint64_t*)&o[8], depth+1);
+      w = *(uint64_t*)&o[0x10];
+   }
+   return out + ")";
+}
+
 SList* print_obj(uint64_t old_adr){
    old_adr &= ~0x7ul;
    //printf("Obj @ 0x%lx %d\n", old_adr, typmap[PAGE(old_adr)]);
@@ -209,27 +307,9 @@ SList* print_obj(uint64_t old_adr){
          return new SList(old_adr,"anon_func_" + to_hex(old_adr));
          } break;
       case LIST_TYPE: {
-         //quoted literal list: walk the cdr chain and print as '(a b ...)
-         //(inner lists without their own quote)
-         vector<SList*> list;
-         uint64_t a = old_adr;
-         int guard = 0;
-         while(a && guard++ < 100000){
-            a &= ~0x7ul;
-            if(pgmap.find(PAGE(a)) == pgmap.end() || typmap[PAGE(a)] != LIST_TYPE){
-               list.push_back(new SList(0,"."));
-               list.push_back(print_obj(a));
-               break;
-            }
-            uint8_t *o = (uint8_t*)(pgmap[PAGE(a)] + OFS(a));
-            SList *car = print_obj(*(uint64_t*)&o[8]);
-            if(car->m_atom == "'" && !car->m_tgt)
-               car->m_atom = "";
-            list.push_back(car);
-            a = *(uint64_t*)&o[0x10];
-         }
-         SList *r = new SList(old_adr,"'", &list);
-         r->m_forceparen = true;
+         //quoted literal list: rendered to text here, as one atom, so the
+         //code transforms (setq -> =, operators, ...) can't rewrite data
+         SList *r = new SList(old_adr, "'" + quoted_text(old_adr, 0));
          r->m_escape = false;
          return r;
          } break;
@@ -439,7 +519,14 @@ SList* printins(uint64_t *pofst, vector<SList*> &stack,bool force_sym=false, int
             uint64_t lofst = *pofst+(((int32_t)u32)+i)*8;
             printins(&lofst,tstack,false,indent+1);
         }
-        ret = new SList(*pofst,"case_value",&tstack);
+        if(tstack.size() >= 2 && tstack[0] && tstack[0]->m_atom == "quote" && tstack[1]){
+           //(quote sym ...): the key is the symbol itself (case keys aren't
+           //evaluated); the remaining words belong to other code
+           vector<SList*> key;
+           key.push_back(tstack[1]);
+           ret = new SList(*pofst,"case_value",&key);
+        } else
+           ret = new SList(*pofst,"case_value",&tstack);
         if(do_push)
            stack.push_back(ret);
         goto done;
@@ -1027,6 +1114,13 @@ SList* printins(uint64_t *pofst, vector<SList*> &stack,bool force_sym=false, int
         args.push_back(new SList(0, v));
         if(stack.size())
            MOV_TO_STACK(args);
+        if(args.size() == 2 && args[1] && args[1]->m_atom == "return" && pending_default < 0){
+           //prog's return(x) stores x in the prog's result slot: the store is
+           //an implementation detail, the source is just return(x), which
+           //the return op already produced as a statement
+           ret = 0;
+           goto done;
+        }
         ret = new SList(*pofst, "setq", &args);
         ret->m_funccall = true;
         if(pending_default >= 0){
@@ -1175,7 +1269,7 @@ void dump_func(uint64_t ofst, Func func, string single_func){
          continue;
       if(consumed.find((*it)->m_ofst) != consumed.end())
          continue;
-      if(!(*it)->m_list.size())
+      if(!(*it)->m_list.size() && (*it)->m_atom != "return" && (*it)->m_atom.rfind("'",0) != 0)
          continue;
 
       if((*it)->m_atom == "@optional"){
@@ -1243,6 +1337,8 @@ void dump_func(uint64_t ofst, Func func, string single_func){
 
    mov_inside_front("minus",proc);
    rename("minus","-",proc);   //the enclosing group prints the parens
+   quote_keyword_values(proc);
+   fold_prog(proc);
    rename("return","return",proc,[](SList*t) {t->m_forceparen=true;});   //return() even without a value
 
    callablefix(proc);
@@ -1255,7 +1351,7 @@ void dump_func(uint64_t ofst, Func func, string single_func){
    renames("if_atom_","if",proc);
    renames("then","then",proc,[](SList*t) {t->m_noparen=true;});
    renames("else","else",proc,[](SList*t) {t->m_noparen=true;});
-   renames("dummy_","",proc, [](SList*t) {t->m_forcebreak=true;});
+   blank_internal_dummies(proc);
    renames("setvar_","setvar",proc);
    renames("let_atom_","setvar",proc);
    //renames("atom_inline_","setvar",proc);
@@ -1527,6 +1623,11 @@ int main(int argc, char** argv){
             //(?name, @key only), and (optional+key count + 1) default words
             uint64_t i = s0;
             while(i < end && sym_str(word(i)) != "") a.push_back(sym_str(word(i++)));
+            //a slot named by the nil or t symbol can't be written as a
+            //parameter: give it a placeholder name (references follow it)
+            for(size_t q=0; q < a.size(); q++)
+               if(a[q] == "nil" || a[q] == "t")
+                  a[q] = "_param" + to_string(q+1);
             uint64_t body = s0 + n;
             for(uint32_t j=0; j < n && j < a.size(); j++) proto.push_back(a[j]);
             uint64_t op = i < end ? word(i) : 0;

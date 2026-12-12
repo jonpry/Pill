@@ -100,14 +100,16 @@ grammar = r"""
      stmts       = stmt ws? stmts?
       
 
-     value      = (keyword_func/func_call2/if/exists/setof/identifier/number/string/NIL/TAU/proglet/lambda/lambda2/nulllist) ws?
+     value      = (keyword_func/func_call2/if/when/unless/case/cond/foreach/for/while/exists/setof/identifier/number/string/NIL/TAU/proglet/lambda/lambda2/nulllist) ws?
 
  
      vexpr      = (LPAR assign RPAR) / value
      aryexpr    = vexpr ws? (LBR assign RBR)?
      bitexpr    = aryexpr ws? ( LT assign GT )?
      rangeexpr  = bitexpr ws? ( LT assign COLON assign GT)?
-     quoteexpr  = (PRIME (assoc_list/list/rangeexpr)) / rangeexpr
+     quoteexpr  = (PRIME (assoc_list/list/qlist/rangeexpr)) / rangeexpr
+     qlist      = LPAR ws? (qitem ws?)* RPAR
+     qitem      = qlist / string / ~r"[^\s()\"]+"
      dotexpr    = DOT? quoteexpr
      getrefexpr = dotexpr (DOT dotexpr)*
      derefexpr  = getrefexpr (ARROW getrefexpr)*
@@ -1409,7 +1411,7 @@ class Visitor(NodeVisitor):
 
            self.locals.append([])
 
-           for e in children[8]:
+           for e in children[8] or []:     #None when there are no parameters
               self.locals[-1].append(e[0]()[1])
               self.c.co_argcount += 1
               self.c.co_varnames.append(e[0]()[1])
