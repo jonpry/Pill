@@ -1014,8 +1014,11 @@ def _gets(f):
       return None
    return s
 
-def substring(s,b,l):
-  return s[(b-1):][:l]
+def substring(s,b,l=None):
+  #b is 1-based; a negative b counts from the end (-1 is the last character)
+  start = b-1 if b > 0 else len(s)+b
+  r = s[max(start,0):]
+  return r if l is None else r[:l]
 
 def setarray(a,b,c):
    a[b] = c

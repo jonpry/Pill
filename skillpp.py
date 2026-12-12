@@ -85,8 +85,27 @@ def class_of(x):
     return None
 
 
+def _eqv_keys(x):
+    """eqv specializers x matches: (eqv nil), or a function or class by name
+    (SKILL++ has one namespace, so a class name evaluates to the function
+    of that name)."""
+    if x is None:
+        return [('eqv', None)]
+    if isinstance(x, SkillClass):
+        return [('eqv', x.name)]
+    if callable(x) and hasattr(x, '__name__'):
+        return [('eqv', x.__name__)]
+    if isinstance(x, str):
+        return [('eqv', x)]
+    return []
+
+
 def cpl_of(x):
     """Precedence list used to dispatch on x."""
+    return _eqv_keys(x) + _cpl_of(x)
+
+
+def _cpl_of(x):
     c = class_of(x)
     if c is not None:
         return c.cpl + ['t']
@@ -162,7 +181,12 @@ def className(c):
     return c.name if isinstance(c, SkillClass) else None
 
 
+native = {}             # class name -> constructor, for classes implemented in Python
+
+
 def allocateInstance(cls):
+    if not isinstance(cls, SkillClass) and _name(cls) in native:
+        return native[_name(cls)]()
     c = cls if isinstance(cls, SkillClass) else classes[_name(cls)]
     return SkillObject(c)
 
@@ -220,8 +244,24 @@ FUNCTIONS = [callNextMethod, nextMethodp, findClass, classOf, className, allocat
 
 # ---- loading ----------------------------------------------------------------
 
-def load_heap_dump(path, read_datum):
-    """Read ctxClasses and ctxMethods from a ctxheap.py dump."""
+def load_heap_dump(path, read_datum, names_by_addr=None):
+    """Read ctxClasses and ctxMethods from a ctxheap.py dump. names_by_addr
+    (hex code address -> function label) renames functions in eqv
+    specializers to their decompiled labels."""
+    names_by_addr = names_by_addr or {}
+
+    def spec_key(spec):
+        if isinstance(spec, list):          # (first-arg-spec t t ...)
+            if any(e is not True for e in spec[1:]):
+                print('skillpp: only the first argument is dispatched on:', spec)
+            spec = spec[0]
+        if isinstance(spec, list) and spec and spec[0] == 'eqv':
+            if len(spec) == 2:              # (eqv nil)
+                return ('eqv', spec[1])
+            label = spec[2][0]              # (eqv function (label@addr))
+            name, addr = label.split('@')
+            return ('eqv', names_by_addr.get(addr, name))
+        return spec
     text = open(path).read()
 
     def quoted(var):
@@ -249,8 +289,9 @@ def load_heap_dump(path, read_datum):
         gen, methods = entry[0], entry[1:]
         table = generics.setdefault(gen, {})
         for spec, label in methods:
-            if isinstance(spec, str):
-                table[spec] = label.split('@')[0]
+            key = spec_key(spec)
+            if isinstance(key, (str, tuple)):
+                table[key] = names_by_addr.get(label.split('@')[1], label.split('@')[0])
     # base classes that live in Virtuoso, not in the context
     for c in list(classes.values()):
         for s in c.supers:

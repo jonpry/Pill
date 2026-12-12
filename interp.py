@@ -305,7 +305,7 @@ class Visitor(NodeVisitor):
              print(traceback.format_exc(limit=5))
              print(node.expr_name)
              print(node.text)
-             exit(0)
+             raise CompileError('compile error')
 
        return gen_nullexpr
 
@@ -315,7 +315,7 @@ class Visitor(NodeVisitor):
           if isinstance(c,list):
              print(node.expr_name)
              assert(False)
-             exit(0)
+             raise CompileError('compile error')
           r = c(ref=ref)          
           if children[op[0]]:
              if op[2]:
@@ -331,7 +331,7 @@ class Visitor(NodeVisitor):
           if isinstance(c,list):
              print(node.expr_name)
              assert(False)
-             exit(0)
+             raise CompileError('compile error')
           if not children[op[0]]:
              return c(ref=ref)
           postinc = op[0] == 0
@@ -686,7 +686,7 @@ class Visitor(NodeVisitor):
              else:
                 print(t)
                 assert(False)
-                exit(0)
+                raise CompileError('compile error')
           else:
              try:
                 v = int(children[0].text)
@@ -917,7 +917,7 @@ class Visitor(NodeVisitor):
            if not callable(children[0][0]):
               print(node.text)
               assert(False)
-              exit(0)
+              raise CompileError('compile error')
            r = children[0][0](ref=ref)
            if r:
               #print "ss1: " + str(self.c.stack_size)
@@ -980,12 +980,16 @@ class Visitor(NodeVisitor):
            el_code()
         if done:
            done()
+        if self.c.stack_size is None:
+           #both branches left (return/go): what follows is unreachable,
+           #carry on at the level the if started with
+           self.c.stack_size = ps
         if(ps!=self.c.stack_size):
            print(ps)
            print(self.c.stack_size)
            print(node.text)
            assert(False)
-           exit(0)
+           raise CompileError('compile error')
         self.c.LOAD_CONST(None)
         self.c.POP_TOP()
 
@@ -1015,7 +1019,7 @@ class Visitor(NodeVisitor):
              print(self.c.stack_size)
              print(node.text)
              assert(False)
-             exit(0)
+             raise CompileError('compile error')
       #    exit(0)
        return gen
  
@@ -1798,15 +1802,20 @@ def load_tech(path):
    runtime.set_dbu(1.0 / tf.dbu)
    return tf
 
+class CompileError(Exception):
+   pass
+
 def load_context(heap_dump, il_files, version=1):
    """Load a decompiled SKILL++ context: classes and method tables from a
    ctxheap.py dump, function bodies from daenerys .il files (named
    label@index.il). Functions called but defined nowhere get placeholders
    that raise when called, naming the missing function."""
    import os, skillpp
-   skillpp.load_heap_dump(heap_dump, runtime.read_datum)
-
    labels = {os.path.basename(f).split('@')[0]: f for f in il_files}
+   by_addr = {os.path.basename(f).split('@')[1].split('.')[0]: os.path.basename(f).split('@')[0]
+              for f in il_files}
+   skillpp.load_heap_dump(heap_dump, runtime.read_datum, by_addr)
+
    called = set()
    for f in il_files:
       called |= set(re.findall(r'(?<![\w\\])([A-Za-z_][A-Za-z_0-9?]*)\(', open(f).read()))
@@ -1826,11 +1835,15 @@ def load_context(heap_dump, il_files, version=1):
       skill.procedures[f.__name__] = f
 
    n = 0
+   failed = load_context.failed = []
    for label, f in sorted(labels.items()):
       if label in skillpp.generics:
          continue                 # generic function stubs: the dispatcher replaces them
-      cload(f, version)
-      n += 1
+      try:
+         cload(f, version)
+         n += 1
+      except Exception as e:
+         failed.append((f, '%s: %s' % (type(e).__name__, e)))
    skillpp.install(skill.procedures, skill.variables)
    return n
 

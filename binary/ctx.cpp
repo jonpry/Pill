@@ -214,6 +214,20 @@ void unquote_prop_names(SList *l, int depth=0){
    for(auto c : l->m_list) unquote_prop_names(c, depth+1);
 }
 
+//a negative number argument prints as (-1): f(a -1) reads as two arguments
+//in SKILL but Pill's grammar reads a subtraction
+void paren_negative_literals(SList *l, int depth=0){
+   if(!l || depth > 400) return;
+   for(auto c : l->m_list){
+      if(!c) continue;
+      const string &a = c->m_atom;
+      if(!c->m_list.size() && a.size() > 1 && a[0] == '-' && (isdigit(a[1]) || a[1] == '.') &&
+         a.find_first_not_of("0123456789.e+-") == string::npos)
+         c->m_atom = "(" + a + ")";
+      paren_negative_literals(c, depth+1);
+   }
+}
+
 //quote(x) where x is already a quoted atom (a LoadLiteral symbol): drop the
 //outer quote so it doesn't print as ''x
 void collapse_double_quote(SList *l, int depth=0){
@@ -1308,13 +1322,23 @@ void dump_func(uint64_t ofst, Func func, string single_func){
    //position in the code array
    fs::path output_path = output_dir / (name->m_atom + "@" + to_hex(func_index) + ".il");
 
+   //the last expression is the function's value: keep it even when it is a
+   //bare atom (let bodies ending in their result variable)
+   SList *last_expr = nullptr;
+   for(auto it=exprs.begin(); it!=exprs.end(); it++)
+      if(*it && consumed.find((*it)->m_ofst) == consumed.end() &&
+         (*it)->m_atom != "kcompile" && (*it)->m_atom != "scompile" &&
+         (*it)->m_atom.rfind("dummy",0) != 0)
+         last_expr = *it;
+
    for(auto it=exprs.begin(); it!=exprs.end(); it++){
 #if 1
       if(!(*it))
          continue;
       if(consumed.find((*it)->m_ofst) != consumed.end())
          continue;
-      if(!(*it)->m_list.size() && (*it)->m_atom != "return" && (*it)->m_atom.rfind("'",0) != 0)
+      if(!(*it)->m_list.size() && (*it)->m_atom != "return" && (*it)->m_atom.rfind("'",0) != 0 &&
+         !(*it == last_expr && pruned.size() && (*it)->m_atom.size() && (*it)->m_atom[0] != '@'))
          continue;
 
       if((*it)->m_atom == "@optional"){
@@ -1336,6 +1360,7 @@ void dump_func(uint64_t ofst, Func func, string single_func){
    proc->print();
 
    unquote_prop_names(proc);
+   paren_negative_literals(proc);
    rename("notp","!",proc);
    rename("addp","+",proc);
    rename("subp","-",proc);

@@ -40,8 +40,13 @@ class TechFile:
         self.layer_by_name = {l.name: l for l in layers}
         self.layer_by_num = {l.number: l for l in layers}
         purposes = self.db.purposes()
-        self.purpose_by_name = {p.name: p.number for p in purposes}
-        self.purpose_by_num = {p.number: p.name for p in purposes}
+        # system purposes that tech files use without defining them
+        builtin = {'drawing%d' % i: 240 + i for i in range(1, 10)}
+        builtin['drawing'] = -1
+        self.purpose_by_name = dict(builtin)
+        self.purpose_by_name.update({p.name: p.number for p in purposes})
+        self.purpose_by_num = {v: k for k, v in builtin.items()}
+        self.purpose_by_num.update({p.number: p.name for p in purposes})
         self.dbu = self.db.dbu_per_uu() or 1000
         self.props = self.db.props()
         self._rules = None
