@@ -188,13 +188,13 @@ def main():
     heap_methods = methods(c)
     gfuns = global_functions(c)
 
-    # names: generic.Class for methods, globals by name
+    # names: generic__Class for methods, globals by name
     for gen, entries in tables.items():
         for spec, f in entries:
             if spec.isidentifier() or all(ch.isalnum() or ch in '_?' for ch in spec):
-                h.labels.setdefault(c.func_start[f], '%s.%s' % (gen, spec))
+                h.labels.setdefault(c.func_start[f], '%s__%s' % (gen, spec))
     for g, k, f in heap_methods:
-        h.labels.setdefault(c.func_start[f], '%s.%s' % (g, k))
+        h.labels.setdefault(c.func_start[f], '%s__%s' % (g, k))
     for nm, f in gfuns:
         h.labels.setdefault(c.func_start[f], nm)
     if len(sys.argv) > 3:

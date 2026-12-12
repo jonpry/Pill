@@ -157,9 +157,9 @@ def global_functions(c):
 
 
 def write_names(c, path):
-    """Names file for daenerys -n: methods as generic.Class, globals by name."""
+    """Names file for daenerys -n: methods as generic__Class, globals by name."""
     with open(path, 'w') as f:
         for g, k, fn in methods(c):
-            f.write('%x %s.%s\n' % (c.func_start[fn], g, k))
+            f.write('%x %s__%s\n' % (c.func_start[fn], g, k))
         for nm, fn in global_functions(c):
             f.write('%x %s\n' % (c.func_start[fn], nm))

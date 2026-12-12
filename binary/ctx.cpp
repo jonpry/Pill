@@ -86,7 +86,7 @@ string func_label(uint64_t start, int depth=0){
       return it->second;
    auto p = func_parent.find(start);
    if(p != func_parent.end() && depth < 32)
-      return func_label(p->second, depth+1) + ".lambda_" + to_hex(start);
+      return func_label(p->second, depth+1) + "__lambda_" + to_hex(start);
    return "lambda_" + to_hex(start);
 }
 
