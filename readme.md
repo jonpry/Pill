@@ -88,6 +88,9 @@ The `oadb` package is a start at reading OpenAccess 22.60 `tech.db` files, aimin
     python3 -m oadb pdk/tech.db -c [GROUP]   # constraints by group
     python3 -m oadb lib/cell/data.dm         # cell/view properties (data.dm)
     python3 -m oadb lib/cell/data.dm --cdf   # the cell's CDF as SKILL text
+    python3 -m oadb lib/cell/layout/layout.oa  # a layout's shapes
+
+Layout cellviews (`layout.oa`) are read by `oadb.LayoutData`: rectangles, polygons, paths and labels with their layer-purpose pairs, in database units. Instances are counted but their masters are not decoded yet. Checked against the OpenAccess API (`oadb/oracle/run_layout.sh`) on a 5nm PDK library, shape for shape.
 
 `data.dm` files (OA's library, cell and view property stores) are read by `oadb.DMData`. In a PDK the cell-level one holds the CDF (`cdfData`), with every parameter's default, choices and callback, plus cell properties like `pdk_version`. Previously that came from `dbOpenBag(...)~>prop~>??` in Virtuoso.
 

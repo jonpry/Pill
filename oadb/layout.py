@@ -1,0 +1,205 @@
+"""OpenAccess layout cellview (layout.oa) reader: shapes.
+
+Layout of the tables (decoded from OA 22.60 files, checked against the OA API):
+
+  0x10c  layer-purpose headers, one row per layer-purpose pair in the cell:
+           0x300  layer number + 1
+           0x301  purpose number + 21   (drawing -1 -> 20)
+  0x10e  shapes, one row per shape (rows = column 0x2):
+           0x103  class code; low 5 bits are the OA shape type: 5 path,
+                  7 polygon, 8 rect, 9 text, 0x10 and up text displays
+                  (higher bits are flags); 0x8000 marks a free row (columns
+                  0x3/0x4 hold the free count and the free list head)
+           0x302  layer-purpose header (1-based row of 0x10c)
+           0x304  bounding box: marker, then l b r t (int32 database units)
+           0x104  for text: 1-based row of the nested text table 0x30e
+           0x30e  nested text table:
+                    0x302  string reference (into 0x13e)
+                    0x304  origin: marker, then x y (int32 database units)
+                    0x305  alignment, 0x306 font, 0x307 orientation (u8)
+           0x30c  nested polygon table: 0x300 points (see below)
+           0x30b  nested path table: 0x300 width (low bit: truncate style),
+                  0x301/0x302 begin/end extension + 1, 0x304 points
+  0x105  instances (origins in raw column 0x301; masters not decoded yet)
+  0x13e  strings: name at offset ref + 0x13 (NUL terminated)
+
+Point lists (polygons, paths) are variable-length byte arrays (offsets,
+lengths, pool) of packed values. A value is 1-4 bytes, little endian. In its first byte, bits
+1-2 are the size in bytes - 1, bit 0 multiplies the value by 100, bit 4 is
+the sign; the magnitude is the word shifted right by 5. The
+first point is absolute (x then y); each further value moves one coordinate,
+alternating between x and y. The row's "length" is 4 * points + 2 when the
+first move is along x, + 4 when along y. A polygon's closing edge is implied.
+For shapes, column 0x104 gives the row in the nested table (1-based).
+"""
+
+import struct
+from collections import namedtuple
+
+from .db import OADatabase
+from .table import ColumnTable
+
+LPP_TABLE = 0x10c
+SHAPE_TABLE = 0x10e
+STRING_TABLE = 0x13e
+
+PATH, POLYGON, RECT, TEXT = 5, 7, 8, 9
+FREE = 0x8000           # class of a row freed by deleting its shape
+TEXT_DISPLAY = 0x10     # class codes from here on: text displays
+INST_TABLE = 0x105
+
+Rect = namedtuple('Rect', 'layer purpose box')               # box: (l, b, r, t) in DBU
+Text = namedtuple('Text', 'layer purpose text origin box')    # origin: (x, y) in DBU
+Polygon = namedtuple('Polygon', 'layer purpose points')       # [(x, y)] in DBU
+Path = namedtuple('Path', 'layer purpose width points style begin_ext end_ext')
+
+def _values(b, count):
+    """count packed values from b. In a value's first byte, bit 0 scales it by
+    100, bits 1-2 are its size in bytes - 1, bit 4 is the sign; the magnitude
+    is the little-endian word shifted right by 5."""
+    out, i = [], 0
+    while len(out) < count:
+        if i >= len(b):
+            raise NotImplementedError('point list ends after %d of %d values' % (len(out), count))
+        n = ((b[i] >> 1) & 3) + 1
+        v = int.from_bytes(b[i:i + n], 'little') >> 5
+        if b[i] & 1:
+            v *= 100
+        out.append(-v if b[i] & 0x10 else v)
+        i += n
+    return out
+
+
+def _point_lists(col, nrows):
+    """Decode a packed point-list column into one [(x, y)] per row."""
+    marker, ow = struct.unpack_from('<II', col, 0)
+    W = {1: 'B', 2: 'H', 4: 'I'}
+    offs = struct.unpack_from('<%d%s' % (nrows, W[ow]), col, 8)
+    pos = (8 + nrows * ow + 3) & ~3
+    lw = struct.unpack_from('<I', col, pos)[0]
+    lens = struct.unpack_from('<%d%s' % (nrows, W[lw]), col, pos + 4)
+    pos = (pos + 4 + nrows * lw + 3) & ~3
+    used = struct.unpack_from('<I', col, pos + 4)[0]
+    pool = col[pos + 20 - 1:]               # offsets are 1-based
+    order = sorted(range(nrows), key=lambda k: offs[k])
+    ends = {}
+    for a, b in zip(order, order[1:] + [None]):
+        ends[a] = offs[b] if b is not None else used + 1
+    out = []
+    for k in range(nrows):
+        n, first = divmod(lens[k], 4)
+        if first not in (2, 0) or not n:
+            #unused rows (deleted shapes) have other values; only rows that
+            #a shape refers to must decode
+            out.append(NotImplementedError('point list kind %d not decoded' % lens[k]))
+            continue
+        if first == 0:                      # first move along y: 4 * points + 4
+            n -= 1
+        try:
+            vals = _values(pool[offs[k]:ends[k]], n + 1)
+        except NotImplementedError as e:
+            out.append(e)
+            continue
+        x, y = vals[0], vals[1]
+        pts = [(x, y)]
+        along_x = first == 2
+        for v in vals[2:]:
+            if along_x:
+                x += v
+            else:
+                y += v
+            pts.append((x, y))
+            along_x = not along_x
+        if len(pts) != n:
+            pts = NotImplementedError('point list of %d points decoded as %d' % (n, len(pts)))
+        out.append(pts)
+    return out
+
+
+def _get(rows, k):
+    r = rows[k]
+    if isinstance(r, Exception):
+        raise r
+    return r
+
+
+class LayoutData(OADatabase):
+    def string(self, ref):
+        d = self.table(STRING_TABLE).data
+        o = ref + 0x13
+        return d[o:d.index(b'\0', o)].decode('latin-1')
+
+    def lpps(self):
+        """[(layer number, purpose number)] in header order."""
+        t = ColumnTable(self.table(LPP_TABLE).data)
+        n = t.count
+        return [(l - 1, p - 21) for l, p in zip(t.array(0x300)[:n], t.array(0x301)[:n])]
+
+    def instances(self):
+        """Number of instances (table 0x105). Their masters and placement
+        are not decoded yet."""
+        t = self.by_id.get(INST_TABLE)
+        if t is None or not t.present:
+            return 0
+        return ColumnTable(t.data).count
+
+    def shapes(self):
+        """Rects, Texts, Polygons and Paths in database order. Other shape
+        kinds raise, naming the class code, until they are decoded."""
+        st = self.by_id.get(SHAPE_TABLE)
+        if st is None or not st.present:
+            return []
+        t = ColumnTable(self.table(SHAPE_TABLE).data)
+        n = t.count
+        lpps = self.lpps()
+        cls = t.classes()[:n]
+        lpp = t.array(0x302)[:n]
+        if any((c & 0x1f) < TEXT_DISPLAY for c in cls if c != FREE):
+            boxes = t.raw(0x304, 'i', 4 * n)
+            boxes = [tuple(boxes[4 * i:4 * i + 4]) for i in range(n)]
+        texts = polys = paths = None
+        row = t.array(0x104)[:n] if 0x104 in t.cols else None
+        out = []
+        for i in range(n):
+            if cls[i] == FREE:      # deleted shape: the row is on the free list
+                continue
+            kind = cls[i] & 0x1f
+            if kind >= TEXT_DISPLAY:    # attribute/property displays: annotation, not geometry
+                continue
+            layer, purpose = lpps[lpp[i] - 1]
+            if kind == RECT:
+                out.append(Rect(layer, purpose, boxes[i]))
+            elif kind == TEXT:
+                if texts is None:
+                    tt = t.nested(0x30e)
+                    m = tt.count
+                    refs = tt.array(0x302)[:m]
+                    xy = tt.raw(0x304, 'i', 2 * m)
+                    texts = [(self.string(refs[k]), tuple(xy[2 * k:2 * k + 2])) for k in range(m)]
+                s, origin = texts[row[i] - 1]
+                out.append(Text(layer, purpose, s, origin, boxes[i]))
+            elif kind == POLYGON:
+                if polys is None:
+                    pt = t.nested(0x30c)
+                    polys = _point_lists(pt.cols[0x300], pt.count)
+                out.append(Polygon(layer, purpose, _get(polys, row[i] - 1)))
+            elif kind == PATH:
+                if paths is None:
+                    pt = t.nested(0x30b)
+                    m = pt.count
+                    widths = pt.array(0x300)[:m]
+                    bext, eext = pt.array(0x301)[:m], pt.array(0x302)[:m]
+                    pts = _point_lists(pt.cols[0x304], m)
+                    paths = []
+                    for k in range(m):
+                        if not widths[k] & 1:
+                            paths.append(NotImplementedError('path style (width word 0x%x)' % widths[k]))
+                        elif isinstance(pts[k], Exception):
+                            paths.append(pts[k])
+                        else:
+                            paths.append((widths[k] - 1, pts[k], 'truncate', bext[k] - 1, eext[k] - 1))
+                w, pts, style, be, ee = _get(paths, row[i] - 1)
+                out.append(Path(layer, purpose, w, pts, style, be, ee))
+            else:
+                raise NotImplementedError('shape class 0x%x (row %d) not decoded' % (cls[i], i))
+        return out

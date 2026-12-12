@@ -10,6 +10,7 @@
   python3 -m oadb pdk/tech.db -c [GROUP]      list constraints (optionally one group)
   python3 -m oadb lib/cell/data.dm            list properties
   python3 -m oadb lib/cell/data.dm --cdf      print the CDF (cdfData) as SKILL text
+  python3 -m oadb lib/cell/layout/layout.oa   list shapes (database units)
 """
 
 import argparse
@@ -53,6 +54,24 @@ def dm_main(a):
     show(dm.props())
 
 
+def layout_main(a):
+    from .layout import LayoutData, Rect, Text, Polygon, Path
+    db = LayoutData(a.file)
+    for s in db.shapes():
+        lp = '%d %d' % (s.layer, s.purpose)
+        if isinstance(s, Rect):
+            print('Rect', lp, *s.box)
+        elif isinstance(s, Text):
+            print('Text', lp, *s.origin, repr(s.text))
+        elif isinstance(s, Polygon):
+            print('Polygon', lp, ' '.join('%d,%d' % p for p in s.points))
+        elif isinstance(s, Path):
+            print('Path', lp, 'width=%d' % s.width, s.style, ' '.join('%d,%d' % p for p in s.points))
+    n = db.instances()
+    if n:
+        print('(%d instances, not decoded)' % n)
+
+
 def main():
     ap = argparse.ArgumentParser(description='OpenAccess tech.db inspector')
     ap.add_argument('file')
@@ -71,6 +90,8 @@ def main():
 
     if os.path.basename(a.file) == 'data.dm':
         return dm_main(a)
+    if a.file.endswith('.oa') and not (a.table or a.strings or a.extract):
+        return layout_main(a)
     db = TechDB(a.file)
 
     if a.layers:

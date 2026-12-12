@@ -1260,6 +1260,37 @@ class Instance(Comp):
         return c
 
 
+def oa_master_loader(libdir, tech):
+    """A master loader reading "lib/cell" from libdir/cell/layout/layout.oa
+    with oadb (layers named through the tech file). Labels are not geometry
+    and are left out."""
+    import os
+    from oadb.layout import LayoutData, Rect as OARect, Text as OAText
+
+    def load(name):
+        cell = name.split('/')[1] if '/' in name else name
+        path = os.path.join(libdir, cell, 'layout', 'layout.oa')
+        if not os.path.exists(path):
+            return None
+        db = LayoutData(path)
+        if db.instances():
+            raise NotImplementedError('master %s has instances (not decoded yet)' % name)
+        u = 1.0 / tech.dbu
+        shapes = []
+        for sh in db.shapes():
+            if isinstance(sh, OAText):
+                continue
+            if not isinstance(sh, OARect):
+                raise NotImplementedError('master %s: %s shapes not supported in instances yet'
+                                          % (name, type(sh).__name__))
+            layer = Layer(tech.layer_by_num[sh.layer].name,
+                          tech.purpose_by_num.get(sh.purpose, 'purpose%d' % sh.purpose))
+            l, b, r, t = sh.box
+            shapes.append((layer, Box(l * u, b * u, r * u, t * u)))
+        return shapes
+    return load
+
+
 def make_Instance(master, name=None, *rest, **kw):
     return Instance(master, name)
 

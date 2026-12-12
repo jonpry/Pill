@@ -13,6 +13,12 @@ oa::LibDefListOpenLibs
 set design [oa::DesignOpen oadbOracle [lindex $argv 0] layout r]
 set block [oa::getTopBlock $design]
 
+proc points {pa} {
+  set out {}
+  for {set i 0} {$i < [oa::getNumElements $pa]} {incr i} { lappend out [oa::get $pa $i] }
+  return $out
+}
+
 proc each {var coll body} {
   upvar 1 $var o
   while {[set o [oa::getNext $coll]] ne ""} { uplevel 1 $body }
@@ -25,8 +31,9 @@ each s [oa::getShapes $block] {
   set lp [list [oa::getLayerNum $s] [oa::getPurposeNum $s]]
   switch $type {
     Rect { set g [oa::getBBox $s] }
-    Polygon { set g [oa::getPoints $s] }
-    PathSeg - Path { set g [list [oa::getWidth $s] [oa::getPoints $s]] }
+    Polygon { set g [points [oa::getPoints $s]] }
+    Path { set st [oa::getStyle $s]; catch {set st [oa::getName $st]}; set ext {}; catch {set ext [list [oa::getBeginExt $s] [oa::getEndExt $s]]}; set g [list [oa::getWidth $s] $st $ext [points [oa::getPoints $s]]] }
+    PathSeg { set g [oa::getBBox $s] }
     Text { set g [list [oa::getOrigin $s] [oa::getText $s]] }
     default { set g [oa::getBBox $s] }
   }
