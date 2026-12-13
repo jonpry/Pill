@@ -675,7 +675,7 @@ def bbox(x, layer=None):
         return b
     if _is_pcell(x):                    # the pcell object: everything in the cell
         return bbox(_leaves(), layer)
-    if not isinstance(x, Comp) and not isinstance(x, CompRef):
+    if not isinstance(x, (Comp, CompRef, ShapeRef)):
         raise TypeError('no bounding box for %r' % (x,))
     return x.bbox(layer)
 
@@ -1611,10 +1611,12 @@ class MissingMaster(Exception):
 
 
 class MasterGeom:
-    """A master's geometry for instances of it: shapes [(layer, Box)] and
-    named components {name: [(layer, Box)]} (for FindCompRef)."""
-    def __init__(self, shapes, named=None):
-        self.shapes, self.named = shapes, named or {}
+    """A master's geometry for instances of it: shapes [(layer, Box)],
+    named components {name: [(layer, Box)]} (for FindCompRef) and terms
+    {name: [pin figures [(layer, Box, points or None)]]} (for FindInstTerm)."""
+    def __init__(self, shapes, named=None, terms=None, polys=None):
+        self.shapes, self.named, self.terms = shapes, named or {}, terms or {}
+        self.polys = polys or {}    # shape index -> outline [(x, y)] of a polygon
 
 
 def _master(name, params=None):
@@ -1723,6 +1725,65 @@ class CompRef:
         self.inst.transform(f)
 
 
+class ShapeRef:
+    """A pin figure of an instance's master, placed by the instance."""
+    def __init__(self, inst, layer, box, points):
+        self.inst, self.layer, self._box, self._points = inst, layer, box, points
+        self.props = {}
+
+    def __getitem__(self, k):
+        if k == 'layer':
+            return self.layer
+        return self.props.get(k)
+
+    def bbox(self, layer=None):
+        if layer is not None and layer != self.layer:
+            return Box()
+        b = self._box.copy()
+        _transform(b, self.inst._apply)
+        return b
+
+    def points(self):
+        out = []
+        for x, y in self._points:
+            px, py = self.inst._apply(x, y)
+            out.append(Point(iCoord(_q(px)), iCoord(_q(py))))
+        return out
+
+    def dir(self):
+        return ['getBBox', 'getLayer'] + (['getPoints'] if self._points else [])
+
+
+class InstPin:
+    def __init__(self, inst, figs):
+        self.shapes = [ShapeRef(inst, l, b, p) for l, b, p in figs]
+
+
+class InstTerm:
+    """FindInstTerm's result: a term of an instance's master."""
+    def __init__(self, inst, name, pins):
+        self.inst, self.name, self.pins = inst, name, pins
+
+    def __getitem__(self, k):
+        return self.name if k == 'name' else None
+
+
+def FindInstTerm(inst, name):
+    pins = inst._geom.terms.get(str(name)) if isinstance(inst, Instance) else None
+    return InstTerm(inst, str(name), pins) if pins is not None else None
+
+
+def GetInstPins(term):
+    return [InstPin(term.inst, figs) for figs in term.pins] if term else []
+
+
+def Dir(obj):
+    """The method names of an object (as Python's dir)."""
+    if hasattr(obj, 'dir'):
+        return obj.dir()
+    return [n for n in dir(obj) if not n.startswith('_')]
+
+
 def FindCompRef(pcell, path, compRef=None):
     """A component of an instance's master by "instance/component" path, or nil."""
     parts = str(path).split('/')
@@ -1791,11 +1852,17 @@ def make_Instance(master, name=None, *rest, params=None, **kw):
 
 
 def Flatten(obj):
-    """Replace an instance by its shapes (as rectangles); returns a Grouping."""
+    """Replace an instance by its shapes (rectangles, and the polygons of a
+    layout master); returns a Grouping."""
     if isinstance(obj, Instance):
         g = Grouping(obj.name)
-        for l, b in obj.shapes:
-            g.add(Rect(l, b))
+        for i, (l, b) in enumerate(obj.shapes):
+            pts = obj._geom.polys.get(i)
+            if pts:                         # a polygon of the master, placed
+                g.add(Polygon(l, [Point(iCoord(_q(x)), iCoord(_q(y)))
+                                  for x, y in (obj._apply(px, py) for px, py in pts)]))
+            else:
+                g.add(Rect(l, b))
         obj.destroy()
         return g
     if isinstance(obj, Grouping):
@@ -1946,6 +2013,8 @@ def ShapeFilter(layer=None):
 def GetPoints(obj):
     if isinstance(obj, Polygon):
         return list(obj.points)
+    if isinstance(obj, ShapeRef) and obj._points:
+        return obj.points()
     b = bbox(obj)
     return [b.location('UPPER_LEFT'), b.location('UPPER_RIGHT'),
             b.location('LOWER_RIGHT'), b.location('LOWER_LEFT')]
@@ -2183,7 +2252,7 @@ def Error(info):
 
 FUNCTIONS = [inScheme, importSkillVar, SetActiveCellView, ClearActiveCellView,
              ClearCurrentCellView, make_ParamArray, make_ParamSpecArray, Add, Open,
-             HandleException, Error, GetActiveCellView, dbGetOverlaps, cdfGetCellCDF, cdfFindParamByName,
+             HandleException, Error, GetActiveCellView, dbGetOverlaps, FindInstTerm, GetInstPins, Dir, cdfGetCellCDF, cdfFindParamByName,
              CurrentCellView, GetGridResolution, DefineGrid,
              make_iCoord, ToFloat, ToUU, Grid, Snap, Bisect, Round, Ceil, Floor,
              Plus, Minus, Mult, Div, Mod, Equalp, Nequalp, Greaterp, Lessp, Geqp, Leqp,

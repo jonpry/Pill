@@ -209,7 +209,7 @@ class Generator:
         if layout.pcell_skill() is not None:
             return self.submaster(cell, params)
         u = 1.0 / self.tech.dbu
-        shapes = []
+        shapes, polys = [], {}
         for sh in layout.shapes():
             if isinstance(sh, Text):
                 continue
@@ -219,9 +219,14 @@ class Generator:
                 l, b, r, t = sh.box
             else:                       # polygons and paths: their extent
                 pts = sh.points
+                if isinstance(sh, Polygon):
+                    polys[len(shapes)] = [(x * u, y * u) for x, y in pts]
                 xs, ys = [p[0] for p in pts], [p[1] for p in pts]
                 l, b, r, t = min(xs), min(ys), max(xs), max(ys)
             shapes.append((layer, pycell.Box(l * u, b * u, r * u, t * u)))
+        terms = {}
+        for tname, pins in layout.terms():
+            terms[tname] = [[self._fig(sh, u) for sh in figs] for figs in pins]
         for inst in layout.insts():
             geom = pycell._master('%s/%s' % (inst.lib, inst.cell), inst.params)
             place = _placer(inst.orient, inst.x * u, inst.y * u)
@@ -229,7 +234,18 @@ class Generator:
                 b = box.copy()
                 pycell._transform(b, place)
                 shapes.append((l, b))
-        return pycell.MasterGeom(shapes)
+        return pycell.MasterGeom(shapes, terms=terms, polys=polys)
+
+    def _fig(self, sh, u):
+        """(Layer, Box, points or None) of a layout shape, in user units."""
+        layer = pycell.Layer(self.tech.layer_by_num[sh.layer].name,
+                             self.tech.purpose_by_num.get(sh.purpose, 'purpose%d' % sh.purpose))
+        if isinstance(sh, Rect):
+            l, b, r, t = sh.box
+            return layer, pycell.Box(l * u, b * u, r * u, t * u), None
+        pts = [(x * u, y * u) for x, y in sh.points]
+        xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+        return layer, pycell.Box(min(xs), min(ys), max(xs), max(ys)), pts
 
     def master_defaults(self, cell):
         """A PCell master's own parameter values (its supermaster's)."""

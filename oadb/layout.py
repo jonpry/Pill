@@ -42,6 +42,10 @@ from .table import ColumnTable, pool_start
 LPP_TABLE = 0x10c
 SHAPE_TABLE = 0x10e
 STRING_TABLE = 0x13e
+NAME_TABLE = 0xa         # the name index: name ids -> string refs
+TERM_COLUMNS = frozenset([0x300, 0x301, 0x302, 0x303, 0x305, 0x306, 0x307, 0x308, 0x309, 0x310])
+FIG_SHAPE = 0x1b         # a pin figure that is a shape (row of the shape table)
+PIN_COLUMNS = frozenset([0x300, 0x301, 0x302, 0x303, 0x305])
 
 PATH, POLYGON, RECT, TEXT = 5, 7, 8, 9
 FREE = 0x8000           # class of a row freed by deleting its shape
@@ -119,6 +123,29 @@ def _point_lists(col, nrows):
         if len(pts) != n:
             pts = NotImplementedError('point list of %d points decoded as %d' % (n, len(pts)))
         out.append(pts)
+    return out
+
+
+def _fig_refs(col, nrows):
+    """A pin's figures (column 0x302): u32 marker, u32 ref count, u32 ?,
+    then fields, each u32 width + values padded to 4 bytes: per row a
+    1-based start and length + 1, per ref its row and its kind."""
+    def field(pos, n):
+        w = struct.unpack_from('<I', col, pos)[0]
+        pos += 4
+        if w == 0 or n == 0:
+            return [], pos
+        v = struct.unpack_from('<%d%s' % (n, {1: 'B', 2: 'H', 4: 'I'}[w]), col, pos)
+        return list(v), (pos + n * w + 3) & ~3
+    nrefs = struct.unpack_from('<I', col, 4)[0]
+    starts, pos = field(12, nrows)
+    lens, pos = field(pos, nrows)
+    rows, pos = field(pos, nrefs)
+    kinds, pos = field(pos, nrefs)
+    out = []
+    for k in range(nrows):
+        a, n = (starts[k], lens[k] - 1) if k < len(starts) and k < len(lens) else (0, 0)
+        out.append([(rows[i], kinds[i]) for i in range(a - 1, a - 1 + n)] if a and n > 0 else [])
     return out
 
 
@@ -315,12 +342,16 @@ class LayoutData(OADatabase):
         texts = polys = paths = None
         row = t.array(0x104)[:n] if 0x104 in t.cols else None
         out = []
+        self._shape_rows = {}      # 1-based shape row -> its shape
         for i in range(n):
             if cls[i] == FREE:      # deleted shape: the row is on the free list
                 continue
             kind = cls[i] & 0x1f
             if kind >= TEXT_DISPLAY:    # attribute/property displays: annotation, not geometry
                 continue
+            if out:
+                self._shape_rows[prev] = out[-1]
+            prev = i + 1
             layer, purpose = lpps[lpp[i] - 1]
             if kind == RECT:
                 out.append(Rect(layer, purpose, boxes[i]))
@@ -357,4 +388,75 @@ class LayoutData(OADatabase):
                 out.append(Path(layer, purpose, w, pts, style, be, ee))
             else:
                 raise NotImplementedError('shape class 0x%x (row %d) not decoded' % (cls[i], i))
+        if out:
+            self._shape_rows[prev] = out[-1]
+        return out
+
+    def names(self):
+        """The design's name index (table 0xa: a directory of sections
+        (u32 ?, u32 count, ids, offsets, sizes), section 2 the number of
+        names, section 0x101 their string refs, stored doubled). A name id 2k+1 (a term's, say) is entry k."""
+        if hasattr(self, '_names'):
+            return self._names
+        self._names = []
+        t = self.by_id.get(NAME_TABLE)
+        if t is None or not t.present:
+            return self._names
+        b = t.data
+        n = struct.unpack_from('<I', b, 0x14)[0]
+        q = struct.unpack_from('<%dQ' % (2 * n), b, 0x18)
+        sec = dict(zip(q[:n], q[n:]))
+        if 2 not in sec or 0x101 not in sec:
+            return self._names
+        # section data at offset + 4: section 2 the count, 0x101 an array
+        count = struct.unpack_from('<I', b, sec[2] + 4)[0]
+        marker, w = struct.unpack_from('<II', b, sec[0x101] + 4)
+        if marker != 0xc8000000 or w not in (1, 2, 4):
+            return self._names
+        vals = struct.unpack_from('<%d%s' % (count, {1: 'B', 2: 'H', 4: 'I'}[w]), b, sec[0x101] + 12)
+        self._names = [self.string(v >> 1) for v in vals]
+        return self._names
+
+    def name(self, nid):
+        if nid & 1:
+            return self.names()[nid >> 1]
+        return 'P__%d' % ((nid - 2) >> 1)      # an unnamed pin's generated name
+
+    def _column_tables(self, cols):
+        out = []
+        for t in self.tables:
+            if not t.present or not 0x100 <= t.id < 0x200:
+                continue
+            try:
+                c = ColumnTable(t.data)
+            except Exception:
+                continue
+            if frozenset(k for k in c.cols if 0x300 <= k < 0x400) == cols:
+                out.append(c)
+        return out
+
+    def terms(self):
+        """[(term name, [pin shapes, one list per pin])] in database order;
+        a term's pins in their chain order (as OpenAccess iterates them)."""
+        terms = self._column_tables(TERM_COLUMNS)
+        pins = [c for c in self._column_tables(PIN_COLUMNS)
+                if not any(c.is_nested(k) for k in c.cols)]
+        if not terms or not pins:
+            return []
+        tt, pt = terms[0], pins[0]
+        if not hasattr(self, '_shape_rows'):
+            self.shapes()
+        nt, npn = tt.count, pt.count
+        tname, first = tt.array(0x300)[:nt], tt.array(0x303)[:nt]
+        first += [0] * (nt - len(first))
+        pfigs, pnext = _fig_refs(pt.cols[0x302], npn), pt.array(0x303)[:npn]
+        out = []
+        for k in range(nt):
+            pl, p, seen = [], first[k], set()
+            while p and p not in seen:
+                seen.add(p)
+                pl.append([self._shape_rows[r] for r, kind in pfigs[p - 1]
+                           if kind == FIG_SHAPE and r in self._shape_rows])
+                p = pnext[p - 1] if p <= len(pnext) else 0     # an empty column: all 0
+            out.append((self.name(tname[k]), pl))
         return out
