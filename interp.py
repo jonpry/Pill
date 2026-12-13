@@ -28,6 +28,7 @@ import traceback
 import bisect
 import tools
 import hashlib
+import os
 import marshal
 import copyreg
 import json
@@ -76,7 +77,7 @@ grammar = r"""
      func_name   = "fixp" / "bar" / "bam"
      listelem    = assign/assoc_list/list  
      ifthen      = THEN ws? stmts ws? (ELSE ws? stmts?)?
-     ifstmt      = stmt (ws? stmt)?
+     ifstmt      = stmt (ws? (ELSE ws?)? stmt)?
      if          = IF LPAR ws? assign ws?  (ifthen/ifstmt) ws? RPAR
      while       = WHILE LPAR ws? assign ws? stmts RPAR
      when        = WHEN LPAR ws? assign ws? stmts RPAR
@@ -498,7 +499,10 @@ class Visitor(NodeVisitor):
              lde2 = self.c.stack_size
              #print node.text + ", Was: " + str(ref) 
              if lde2 - lde1 == 2:
-                self.c.BINARY_SUBSCR()
+                self.c.BUILD_TUPLE(2)
+                self.c.LOAD_GLOBAL('_getprop')
+                self.c.ROT_TWO()
+                self.c.CALL_FUNCTION(1)
              for i in range(len(children[1])):
                 e = children[1][i]
                 e[1](ref=True)  
@@ -524,7 +528,11 @@ class Visitor(NodeVisitor):
              lde2 = self.c.stack_size
              #print node.text + ", Was: " + str(ref) 
              if lde2 - lde1 == 2:
-                self.c.BINARY_SUBSCR()
+                #(a->b)->c: read a->b like any property (property lists, nil)
+                self.c.BUILD_TUPLE(2)
+                self.c.LOAD_GLOBAL('_getprop')
+                self.c.ROT_TWO()
+                self.c.CALL_FUNCTION(1)
              #stack: obj
              #self.c.LOAD_CONST(self.c.stack_size)
              #self.pprint("Stack at lderef left: ")
@@ -628,6 +636,12 @@ class Visitor(NodeVisitor):
               children[1][0][1][0]()
            else:
               self.c.LOAD_CONST(None)
+           if not getattr(self.c, 'prog_level', 0):
+              #outside any prog of this function (e.g. a loop body the
+              #compiler made a closure): return from the enclosing prog
+              self.c.LOAD_GLOBAL('_nonlocal_return')
+              self.c.ROT_TWO()
+              self.c.CALL_FUNCTION(1)
            self.do_return()
         return gen_return
 
@@ -772,7 +786,13 @@ class Visitor(NodeVisitor):
           #print self.c.stack_size
 
           self.c.LOAD_CONST(None) #Nil is default return value
+          is_prog = node.text.lstrip().startswith('prog')
+          if is_prog:
+             self.c.prog_level = getattr(self.c, 'prog_level', 0) + 1
+             self.c.has_prog = True
           children[3]()
+          if is_prog:
+             self.c.prog_level -= 1
           #TODO: returns should point here but need a stack of stack target sizes first 
           #restore var
           try:
@@ -1002,7 +1022,8 @@ class Visitor(NodeVisitor):
   #ifthen      = THEN ws? stmts ws? (ELSE ws? stmts?)?
   #  ifstmt      = stmt (ws? stmt)?
     def visit_ifstmt(self,node,children):
-       return (children[0],children[1][0][1] if children[1] else None)
+       #if(c a [else] b): the else keyword is optional here
+       return (children[0],children[1][0][2] if children[1] else None)
 
     def visit_ifthen(self,node,children):
        return (children[2],children[4][0][2][0] if children[4] and children[4][0][2] else None)
@@ -1379,8 +1400,11 @@ class Visitor(NodeVisitor):
                   self.c.CALL_FUNCTION(2)
                   self.c.POP_TOP()
                else:
-                  #stack: rhs,rhs,obj,label
-                  self.c.STORE_SUBSCR()#TOS1[TOS] = TOS2.
+                  #stack: rhs,rhs,obj,label: _setitem(rhs, obj, label)
+                  self.c.LOAD_GLOBAL('_setitem')
+                  self.c.ROT_FOUR()
+                  self.c.CALL_FUNCTION(3)
+                  self.c.POP_TOP()
                   #print "Bs: " + str(self.c.stack_size) 
                #exit(0)
             else:
@@ -1482,7 +1506,8 @@ class Visitor(NodeVisitor):
        self.c.co_argcount = 0
        self.c.co_varnames = []
        self.c.co_firstlineno = 1
-       self.c.co_name = "lambda_" + str(lambda_count)
+       #not a decompiler label, and unique across files compiled in other runs
+       self.c.co_name = "pill_lambda_%s_%d" % (os.path.basename(getattr(self, 'filename', '') or '').split('.')[0], lambda_count)
        lambda_count += 1
 
        self.prolog()
@@ -1619,9 +1644,12 @@ class Visitor(NodeVisitor):
 
            self.c.RETURN_VALUE()
 
+           has_prog = getattr(self.c, 'has_prog', False)
            f = types.FunctionType(self.c.code(),globals())
-           skill.procedures[proc] = f
+           skill.procedures[proc] = _catch_return(f) if has_prog else f
            skill.iprocs[proc] = f.__code__
+           if has_prog:
+              skill.prog_procs.add(proc)
            self.code_stack = self.code_stack[:-1]
            self.c = self.code_stack[-1]
            self.c.LOAD_CONST(True)
@@ -1678,6 +1706,7 @@ class _Globals(dict):
 
 skill.variables = _Globals()
 skill.varstack = {}
+skill.prog_procs = set()      #procedures with a prog (they catch non-local returns)
 
 #Code and evalstring() require different handling of parenthesis, fun
 grammar = Grammar(grammar)
@@ -1730,7 +1759,35 @@ def bindArgs(args, kwargs, required, optional, key, rest):
       out[rest] = list(args[i:])
    return out
 
+_VARLOG = []          #names pushed by PushVars, innermost last
+
+class _NonLocalReturn(Exception):
+   def __init__(self, value):
+      self.value = value
+
+def _nonlocal_return(value):
+   raise _NonLocalReturn(value)
+
+def _catch_return(f):
+   """A function with a prog: a return from inside a closure it calls exits
+   here with the value, after undoing the bindings left pushed."""
+   def call(*args, **kwargs):
+      mark = len(_VARLOG)
+      try:
+         return f(*args, **kwargs)
+      except _NonLocalReturn as e:
+         while len(_VARLOG) > mark:
+            v = _VARLOG.pop()
+            if skill.varstack.get(v):
+               skill.variables[v] = skill.varstack[v][-1]
+               skill.varstack[v] = skill.varstack[v][:-1]
+         return e.value
+   call.__name__ = f.__name__
+   call.__wrapped__ = f
+   return call
+
 def PushVars(l):
+   _VARLOG.extend(l)
    for e in l:
      if e not in skill.varstack:
        skill.varstack[e] = []
@@ -1741,6 +1798,8 @@ def PushVars(l):
      skill.variables[e] = None
 
 def PopVars(l):
+   if l:
+      del _VARLOG[-len(l):]
    for e in l:
       skill.variables[e] = skill.varstack[e][-1]
       skill.varstack[e] = skill.varstack[e][:-1]
@@ -1852,6 +1911,26 @@ def _sdiv(a, b):
       return q if (a >= 0) == (b >= 0) else -q
    return a / b
 
+class _NilTable(dict):
+   """A table made with makeTable(name nil): missing keys read as nil."""
+   def __missing__(self, key):
+      return None
+
+def _setitem(value, obj, key):
+   """obj->key = value / obj[key] = value; on a disembodied property list
+   (nil name value ...) the name's value is replaced or added."""
+   if isinstance(obj, list) and isinstance(key, str) and (not obj or obj[0] is None):
+      for i in range(1, len(obj) - 1, 2):
+         if obj[i] == key:
+            obj[i + 1] = value
+            return value
+      if not obj:
+         obj.append(None)
+      obj.extend([key, value])
+      return value
+   obj[key] = value
+   return value
+
 def _seq(x):
    return () if x is None else x
 
@@ -1874,7 +1953,7 @@ class CompileError(Exception):
    pass
 
 # bump when code generation changes: .ilc caches of another version are rebuilt
-COMPILER_VERSION = 10  # 6: ~> assigns; 7: loops over nil, forall; 8: cond values; 9: setof; 10: integer /
+COMPILER_VERSION = 14  # 6: ~> assigns; 7: loops over nil, forall; 8: cond values; 9: setof; 10: integer /; 11: lambda names; 12: stores via _setitem; 13: non-local return; 14: (a->b)->c
 
 def missing(name):
    """A placeholder for a function defined nowhere: raises when called."""
@@ -1883,6 +1962,19 @@ def missing(name):
    f.__name__ = name
    f._missing = True
    return f
+
+def run_init_procs(names):
+   """Call a context's init procedures; [(name, error)] for those that fail."""
+   errors = []
+   for name in names:
+      f = skill.procedures.get(name)
+      if f is None or getattr(f, '_missing', False):
+         continue
+      try:
+         f()
+      except Exception as e:
+         errors.append((name, '%s: %s' % (type(e).__name__, e)))
+   return errors
 
 def load_context(heap_dump, il_files, version=COMPILER_VERSION):
    """Load a decompiled SKILL++ context: classes and method tables from a
@@ -1931,8 +2023,12 @@ def load_context(heap_dump, il_files, version=COMPILER_VERSION):
          skill.procedures[k] = v
    for k, v in skillpp.defines.items():     #the runtime's own bindings win
       if k not in skill.variables:
-         skill.variables[k] = v
+         skill.variables[k] = _NilTable() if v == '#<table>' else v
    skillpp.install(skill.procedures, skill.variables)
+   #the context's init procedures (Virtuoso's callInitProc): run by the
+   #caller once the host runtime's functions are installed
+   m = re.search(r'^_initProcs = \((.*)\)\s*$', open(heap_dump).read(), re.M)
+   load_context.init_procs = re.findall(r'(?<!")\b([A-Za-z_][\w?]*)\b(?!")', m.group(1)) if m else []
    return n
 
 def cload(code,version):
@@ -1944,14 +2040,19 @@ def cload(code,version):
       assert(p['code'] == code)
       assert(p['hash'] == h)
       #interp.skill.iprocs = p['functions']
+      progs = p.get('progs', ())
       for k,v in p['functions'].items():
-          skill.procedures[k] = types.FunctionType(v,globals())
+          f = types.FunctionType(v,globals())
+          skill.procedures[k] = _catch_return(f) if k in progs else f
+          if k in progs:
+             skill.prog_procs.add(k)
    except Exception as e:
       print(e)
       print("Compiling: " + code)
       skill.iprocs = {} #clear already loaded functions
       load(code)
-      p = { 'version' : version, 'code' : code, 'hash' : h, 'functions' : skill.iprocs}
+      p = { 'version' : version, 'code' : code, 'hash' : h, 'functions' : skill.iprocs,
+            'progs' : [k for k in skill.iprocs if k in skill.prog_procs]}
       pickle.dump( p, open( compiled, "wb" ) )
 
 

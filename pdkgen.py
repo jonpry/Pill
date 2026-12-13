@@ -121,12 +121,14 @@ class Generator:
         open(layermap, 'w').close()
         interp.init(layermap)
         self.tech = interp.load_tech(tech)
+        inits = []
         for heap, il_dir in contexts:
             files = sorted(glob.glob(os.path.join(il_dir, '*.il')))
             t0 = time.time()
             n = interp.load_context(heap, files)
             print('%s: loaded %d SKILL++ functions in %.0fs (%d failed to compile)'
                   % (heap, n, time.time() - t0, len(interp.load_context.failed)))
+            inits.append((heap, interp.load_context.init_procs))
         pycell.install(interp.skill, tech=self.tech)
         pycell._state['master_loader'] = self.load_master
         pycell._state['cell_props_loader'] = self.cell_props
@@ -136,6 +138,9 @@ class Generator:
         self.procs = interp.skill.procedures
         if runtime_source:
             self.load_runtime_methods(runtime_source, set(runtime_classes))
+        for heap, names in inits:            # the contexts' init procedures, last
+            for name, err in interp.run_init_procs(names):
+                print('%s: init procedure %s failed: %s' % (heap, name, err))
 
     def load_runtime_methods(self, path, classes):
         """Translate the runtime's s-expression methods on classes and add the
@@ -301,6 +306,7 @@ class Generator:
         # bindings and method dispatch frames (a cell that fails leaves its
         # bindings pushed)
         variables, varstack = interp.skill.variables, interp.skill.varstack
+        varlog = list(interp._VARLOG)
         saved = (dict(variables), {k: list(v) for k, v in varstack.items()}, len(skillpp._frames),
                  {n: dict(c.data) for n, c in skillpp.classes.items()}, dict(pycell._state))
         try:
@@ -311,6 +317,7 @@ class Generator:
             variables.update(saved[0])
             varstack.clear()
             varstack.update(saved[1])
+            interp._VARLOG[:] = varlog
             del skillpp._frames[saved[2]:]
             for n, data in saved[3].items():
                 c = skillpp.classes.get(n)

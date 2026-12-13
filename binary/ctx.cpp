@@ -50,7 +50,8 @@ bool g_nameless = false;                  //functions have no name word
 map<uint64_t,uint64_t> cell_to_start;     //function cell address -> code word index
 map<uint64_t,vector<string>> func_args;   //code word index -> argument names
 map<uint64_t,uint64_t> func_parent;       //code word index -> enclosing function's
-map<uint64_t,string> func_names;          //code word index -> name (--names file)
+map<uint64_t,string> func_names;
+set<uint64_t> g_shifted;                   //functions whose header starts one word late          //code word index -> name (--names file)
 map<uint64_t,uint64_t> func_body;         //code word index -> word index where code starts
 map<uint64_t,vector<string>> func_proto;  //code word index -> parameter list as printed
 uint64_t cur_func = 0;                    //code word index of the function being decoded
@@ -92,6 +93,15 @@ string func_label(uint64_t start, int depth=0){
    if(p != func_parent.end() && depth < 32)
       return func_label(p->second, depth+1) + "__lambda_" + to_hex(start);
    return g_lambda_prefix + "lambda_" + to_hex(start);
+}
+
+//a number or string literal (a body that is only its value, e.g. a constant)
+bool is_literal_atom(const string &a){
+   if(a.empty()) return false;
+   if(a[0] == '"') return true;
+   char *end = nullptr;
+   strtod(a.c_str(), &end);
+   return end && *end == 0;
 }
 
 //an @optional/@key parameter of the function being decoded
@@ -1330,6 +1340,10 @@ void dump_func(uint64_t ofst, Func func, string single_func){
       name = new SList(0, func_label(func_index));
    } else {
       vector<SList*> name_stack;          //the name word is not code
+      if(g_shifted.count(func_index)){
+         nofst += 8;
+         ofst += 8;
+      }
       name = printins(&nofst,name_stack,true,0);
       ofst += 8;
       //the name word: a method's reads "/* (Class) */ generic", a closure's is
@@ -1401,7 +1415,12 @@ void dump_func(uint64_t ofst, Func func, string single_func){
    //SKILL++ methods/closures don't start with their name (often the first
    //argument instead), so names repeat: keep every function by adding its
    //position in the code array
-   fs::path output_path = output_dir / (name->m_atom + "@" + to_hex(func_index) + ".il");
+   //file systems limit a name to 255 bytes: a deep closure's label is cut
+   //(its procedure keeps the full label; the file name only has to be unique)
+   string file_label = name->m_atom;
+   if(file_label.size() > 200)
+      file_label = file_label.substr(0, 120) + "__" + to_hex(std::hash<string>{}(file_label) & 0xffffffff);
+   fs::path output_path = output_dir / (file_label + "@" + to_hex(func_index) + ".il");
 
    //the last expression is the function's value: keep it even when it is a
    //bare atom (let bodies ending in their result variable)
@@ -1419,7 +1438,8 @@ void dump_func(uint64_t ofst, Func func, string single_func){
       if(consumed.find((*it)->m_ofst) != consumed.end())
          continue;
       if(!(*it)->m_list.size() && !(*it)->m_funccall && (*it)->m_atom != "return" && (*it)->m_atom.rfind("'",0) != 0 &&
-         !(*it == last_expr && pruned.size() && (*it)->m_atom.size() && (*it)->m_atom[0] != '@'))
+         !(*it == last_expr && (pruned.size() || is_literal_atom((*it)->m_atom)) &&
+           (*it)->m_atom.size() && (*it)->m_atom[0] != '@'))
          continue;
 
       if((*it)->m_atom == "@optional"){
@@ -1536,6 +1556,8 @@ void dump_func(uint64_t ofst, Func func, string single_func){
    printf("\nCD: **********Post transform********\nCD: ");
 
    FILE *f = fopen(output_path.c_str(),"w+");
+   if(!f)
+      throw DecodeError("cannot write " + output_path.string());
    print_reset(f);
    proc->print();
    printf("\n");
@@ -1743,6 +1765,19 @@ int main(int argc, char** argv){
       ofst += 8;
    arytab = ofst;
 
+   //--names labels (read first: the header parsing below uses them)
+   {
+      if(args::get(names_file) != ""){
+         FILE *nf = fopen(args::get(names_file).c_str(), "r");
+         char line[1024];
+         while(nf && fgets(line, sizeof(line), nf)){
+            unsigned long idx; char nm[1000];
+            if(sscanf(line, "%lx %999s", &idx, nm) == 2)
+               func_names[idx] = nm;
+         }
+         if(nf) fclose(nf);
+      }
+   }
    //Function starts, argument names and closure nesting (for SKILL++ files)
    {
       auto sym_str = [](uint64_t w) -> string {
@@ -1773,9 +1808,25 @@ int main(int argc, char** argv){
          uint64_t s0 = starts[k] + (g_nameless ? 0 : 1);
          //some contexts put a stray word (the previous function's last
          //literal) before a method's name word: the name is then word 1
-         if(!g_nameless && s0 < starts[k] + funcs[k].m_len &&
-            sym_str(word(s0)).rfind("/* (", 0) == 0 && sym_str(word(s0 - 1)).rfind("/* (", 0) != 0)
-            s0++;
+         if(!g_nameless && s0 < starts[k] + funcs[k].m_len){
+            auto lead = [&](uint64_t i){ uint32_t c = 0;
+               while(i + c < starts[k] + funcs[k].m_len && sym_str(word(i + c)) != "") c++;
+               return c; };
+            //"/* (Class) */ generic" (a method) or "/* generic */ name"
+            bool method_name = sym_str(word(s0)).rfind("/* ", 0) == 0 &&
+                               sym_str(word(s0 - 1)).rfind("/* ", 0) != 0;
+            //a closure: its name word (the function object) is word 1
+            bool closure = funcs[k].m_args && lead(s0) < funcs[k].m_args &&
+                           sym_str(word(s0)) == "" && lead(s0 + 1) >= funcs[k].m_args;
+            //a global function: word 1 is its own name (from --names)
+            auto nm = func_names.find(starts[k]);
+            bool own_name = nm != func_names.end() && sym_str(word(s0)) == nm->second &&
+                            sym_str(word(s0 - 1)) != nm->second;
+            if(method_name || closure || own_name){
+               s0++;
+               g_shifted.insert(starts[k]);
+            }
+         }
          uint32_t n = funcs[k].m_args;
          uint64_t end = starts[k] + funcs[k].m_len;
          vector<string> a, proto;
@@ -1880,16 +1931,6 @@ int main(int argc, char** argv){
          if(f == pr.first){ func_parent.erase(pr.first); break; }
       }
       g_lambda_prefix = args::get(lambda_prefix);
-      if(args::get(names_file) != ""){
-         FILE *nf = fopen(args::get(names_file).c_str(), "r");
-         char line[1024];
-         while(nf && fgets(line, sizeof(line), nf)){
-            unsigned long idx; char nm[1000];
-            if(sscanf(line, "%lx %999s", &idx, nm) == 2)
-               func_names[idx] = nm;
-         }
-         if(nf) fclose(nf);
-      }
    }
 
 #if 1

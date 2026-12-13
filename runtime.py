@@ -487,24 +487,25 @@ def rodAlign(alignObj,alignHandle,refObj=None,refHandle=None,ySep=0,xSep=0,refPo
       alignObj['_masters'].append(refObj)
       refObj['_slaves'].append(alignObj)
 
+# a bBox ((left bottom) (right top)), or a rod object
 def leftEdge(rod):
-   if isinstance(rod,list):
+   if isinstance(rod,(list,tuple)):
         return rod[0][0]
    return rod['lL'][0]
 
 def topEdge(rod):
-   if isinstance(rod,list):
-        return rod[1][0] + rod[1][1]
+   if isinstance(rod,(list,tuple)):
+        return rod[1][1]
    return rod['uR'][1]
 
 def bottomEdge(rod):
-   if isinstance(rod,list):
-        return rod[1][0] 
+   if isinstance(rod,(list,tuple)):
+        return rod[0][1]
    return rod['lL'][1]
 
 def rightEdge(rod):
-   if isinstance(rod,list):
-        return rod[0][0] + rod[0][1]
+   if isinstance(rod,(list,tuple)):
+        return rod[1][0]
    return rod['uR'][0]
 
 def addPoint(a,b):
@@ -933,14 +934,10 @@ def strcat(*a):
    return ret
 
 def mmax(*l):
-   print("mmax")
-   print(*l)    
-   return max(*l)
+   return max(l)          #max(n1 [n2 ...]): one argument is its own maximum
 
 def mmin(*l):
-   print("mmin")
-   print(*l)    
-   return min(*l)
+   return min(l)
 
 class SkillError(Exception):
    pass
@@ -1038,8 +1035,50 @@ def getq(a,b):
 def snot(a):
     return not a
 
-def eval(v):
-#TODO: handle props
+# ---- dbPointArray booleans: lists of point lists, as polygons ------------------
+
+def _pa_region(arrays):
+   import pycell
+   u = pycell._dbu()
+   r = db.Region()
+   for pts in arrays or []:
+      q = []
+      for p in pts:
+         x, y = (p.x, p.y) if hasattr(p, 'x') else (p[0], p[1])
+         q.append(db.Point(int(round(float(x) / u)), int(round(float(y) / u))))
+      if len(q) == 2:                       # a bBox
+         r.insert(db.Box(q[0], q[1]))
+      elif len(q) > 2:
+         r.insert(db.Polygon(q))
+   return r
+
+def _pa_list(region):
+   import pycell
+   u = pycell._dbu()
+   out = []
+   for poly in region.merged().each():
+      out.append([[pycell._q(x * u), pycell._q(y * u)] for x, y in pycell._keyhole(poly)])
+   return out or None
+
+def dbPointArrayAnd(cv, a, b=None):
+   return _pa_list(_pa_region(a) & _pa_region(a if b is None else b))
+
+def dbPointArrayAndNot(cv, a, b):
+   return _pa_list(_pa_region(a) - _pa_region(b))
+
+def dbPointArrayOr(cv, a, b=None):
+   return _pa_list(_pa_region(a) + _pa_region(b))
+
+def dbPointArrayXor(cv, a, b):
+   return _pa_list(_pa_region(a) ^ _pa_region(b))
+
+def dbPointArraySize(cv, a, size):
+   import pycell
+   return _pa_list(_pa_region(a).sized(int(round(float(size) / pycell._dbu()))))
+
+def eval(v, env=None):
+   """eval(datum [env]): a symbol's value (the globals stand for the
+   top-level environment), other data as they are."""
    if isinstance(v,Lazy):
       return interp(v.expr)
    if isinstance(v,str):
@@ -1225,6 +1264,7 @@ def run(layermap_file,s,r,l,p):
    skill.procedures['abs'] = abs
    skill.procedures['artError'] = artError
    skill.procedures['eval'] = eval
+   skill.procedures['schemeTopLevelEnv'] = lambda: None   #the globals
    skill.procedures['float'] = float
    skill.procedures['nth'] = nth
    skill.procedures['index'] = skill_index
@@ -1243,6 +1283,8 @@ def run(layermap_file,s,r,l,p):
    skill.procedures['infile'] = open
    skill.procedures['ddGetObjReadPath'] = ddGetObjReadPath
    skill.procedures['getShellEnvVar'] = lambda name: None   #a stock environment: variables unset
+   for f in (dbPointArrayAnd, dbPointArrayAndNot, dbPointArrayOr, dbPointArrayXor, dbPointArraySize):
+      skill.procedures[f.__name__] = f
    skill.procedures['_gets'] = _gets
    skill.procedures['isPreSet'] = findFunc('isPreSet')
    skill.procedures['isFile'] = os.path.isfile

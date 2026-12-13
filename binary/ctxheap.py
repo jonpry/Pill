@@ -183,6 +183,11 @@ class Heap:
             o = c.obj(v)
             if o and o[0] == FUN:
                 continue
+            if o and o[0] == 20:
+                #a table: its entries live in Virtuoso's core heap, not the
+                #context (e.g. caches filled at run time): an empty table
+                out.append((n, '"#<table>"'))
+                continue
             text = self.render(v)
             if '#<' in text or 'function(' in text:
                 continue
@@ -256,7 +261,7 @@ def main():
 
     w("ctxDefines = '(\n")
     for nm, v in h.defines():
-        w('  (%s %s)\n' % (nm, h.render(v)))
+        w('  (%s %s)\n' % (nm, v if isinstance(v, str) else h.render(v)))
     w(')\n\n')
 
     w(';; ---- global functions ----\n')

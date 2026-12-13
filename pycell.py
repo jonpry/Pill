@@ -36,7 +36,15 @@ def read_cdf(text, read_datum):
 
 class CellView(Props):
     """The PCell's cellview: ->parameters (values given for this instance),
-    ->cell (with the cell's CDF), ->libName, ->cellName, ->viewName."""
+    ->cell (with the cell's CDF), ->libName, ->cellName, ->viewName, ->bBox
+    (of the shapes made so far)."""
+    def __missing__(self, key):
+        if key == 'bBox':
+            b = Box()
+            for c in _leaves():
+                b.merge(c.bbox())
+            return [[b.left, b.bottom], [b.right, b.top]] if b.normal() else None
+        return None
     def __init__(self, lib, cell, view='layout', parameters=None, cdf=None):
         super().__init__(libName=lib, cellName=cell, viewName=view,
                          parameters=Props(parameters or {}),
@@ -228,6 +236,10 @@ def Mult(*args):
         all(isinstance(a, (iCoord, int)) for a in args) else r
 
 
+def _isnum(x):
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
 def Div(a, b):
     return float(a) / float(b)
 
@@ -238,6 +250,8 @@ def Mod(a, b):
 
 def _cmp(op, name):
     def f(a, b):
+        if name in ('Equalp', 'Nequalp') and not (_isnum(a) and _isnum(b)):
+            return (a == b) if name == 'Equalp' else (a != b)   # equal / nequal
         return op(_q(a), _q(b))
     f.__name__ = name
     return f
@@ -487,6 +501,9 @@ class Comp:
     def __getitem__(self, k):
         if k == 'name':
             return self.name
+        if k == 'bBox':                     # the database bounding box ((l b) (r t))
+            b = self.bbox()
+            return [[b.left, b.bottom], [b.right, b.top]] if b.normal() else None
         return self.props.get(k)
 
     def destroy(self):
@@ -647,6 +664,11 @@ def bbox(x, layer=None):
     if isinstance(x, Point):
         return Box(x.x, x.y, x.x, x.y)
     if isinstance(x, (list, tuple)):
+        if len(x) == 2 and all(_isnum(v) for v in x):              # a point (x y)
+            return Box(x[0], x[1], x[0], x[1])
+        if len(x) == 2 and all(isinstance(p, (list, tuple)) and len(p) == 2 and
+                               all(_isnum(v) for v in p) for p in x):
+            return Box(x[0][0], x[0][1], x[1][0], x[1][1])          # a bBox ((l b) (r t))
         b = Box()
         for e in x:
             b.merge(bbox(e, layer))
@@ -854,8 +876,9 @@ def AlignLocation(obj, loc=None, refComp=None, refLoc=None, offset=None):
     return _move(obj, dx, dy)
 
 
-def AlignLocationToPoint(obj, loc, pt):
-    src = bbox(obj).location(loc)
+def AlignLocationToPoint(obj, loc, pt, filter=None):
+    """Move obj so its loc location (of its shapes on layer filter) is at pt."""
+    src = bbox(obj, make_Layer(filter) if filter is not None else None).location(loc)
     return _move(obj, pt.x - src.x, pt.y - src.y)
 
 
@@ -866,7 +889,9 @@ def make_Rect(layer, box=None, *rest):
 
 
 def make_Polygon(layer, points):
-    return Polygon(make_Layer(layer), points)
+    # points may be Points or SKILL (x y) lists
+    return Polygon(make_Layer(layer), [p if isinstance(p, Point) else Point(p[0], p[1])
+                                       for p in points])
 
 
 def make_Path(layer, width, points):
@@ -921,11 +946,13 @@ def FillBBoxWithRects(cls, layer, box, width=None, height=None, spaceX=None, spa
             ys = [box.bottom]
         if abs(width - (box.right - box.left)) < 1e-9:
             xs = [box.left]
-    g = group if group is not None else Grouping()
-    for x in xs:
-        for y in ys:
-            g.add(Rect(layer, Box(x, y, x + width, y + height)))
-    return g
+    # the shapes made, as a list (as the runtime's rodFillBBoxWithRects);
+    # they also go into group when one is given
+    shapes = [Rect(layer, Box(x, y, x + width, y + height)) for x in xs for y in ys]
+    if group is not None:
+        for r in shapes:
+            group.add(r)
+    return shapes
 
 
 # ---- groupings and component lookup ---------------------------------------------
@@ -2099,6 +2126,23 @@ def GetActiveCellView(lib=None):
     return _state['cellview']
 
 
+def dbGetOverlaps(cv, region, lpp=None, depth=0, *rest):
+    """The cell's shapes (on lpp: (layer) or (layer purpose)) whose boxes
+    overlap or touch region."""
+    want = None
+    if lpp is not None:
+        want = make_Layer(*lpp) if isinstance(lpp, (list, tuple)) else make_Layer(lpp)
+    r = bbox(region)
+    out = []
+    for c in _leaves():
+        if isinstance(c, Instance) or (want is not None and c.layer != want):
+            continue
+        b = c.bbox()
+        if b.normal() and b.left <= r.right and r.left <= b.right and b.bottom <= r.top and r.bottom <= b.top:
+            out.append(c)
+    return out or None
+
+
 def cdfGetCellCDF(cell):
     return cell['cdf'] if cell else None
 
@@ -2139,7 +2183,7 @@ def Error(info):
 
 FUNCTIONS = [inScheme, importSkillVar, SetActiveCellView, ClearActiveCellView,
              ClearCurrentCellView, make_ParamArray, make_ParamSpecArray, Add, Open,
-             HandleException, Error, GetActiveCellView, cdfGetCellCDF, cdfFindParamByName,
+             HandleException, Error, GetActiveCellView, dbGetOverlaps, cdfGetCellCDF, cdfFindParamByName,
              CurrentCellView, GetGridResolution, DefineGrid,
              make_iCoord, ToFloat, ToUU, Grid, Snap, Bisect, Round, Ceil, Floor,
              Plus, Minus, Mult, Div, Mod, Equalp, Nequalp, Greaterp, Lessp, Geqp, Leqp,
