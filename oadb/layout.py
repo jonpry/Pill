@@ -33,6 +33,7 @@ first move is along x, + 4 when along y. A polygon's closing edge is implied.
 For shapes, column 0x104 gives the row in the nested table (1-based).
 """
 
+import re
 import struct
 from collections import namedtuple
 
@@ -166,9 +167,10 @@ class LayoutData(OADatabase):
         """The SKILL text stored with a SKILL PCell's layout (the let() that
         defines pcGenCell), or None. It is kept as a length-prefixed blob:
         u32 length + a few bytes (5, 7, ... seen), u32 length, text."""
-        i = self.data.find(b'procedure(pcGenCell')
-        if i < 0:
+        m = re.search(rb'procedure\(\s*pcGenCell', self.data)
+        if m is None:
             return None
+        i = m.start()
         for p in range(i, max(i - 4096, 8), -1):
             a, n = struct.unpack_from('<II', self.data, p - 8)
             if n < a <= n + 16 and p + n > i and n < 1 << 24:

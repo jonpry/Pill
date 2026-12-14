@@ -147,6 +147,18 @@ def techGetPurposeName(tf, num):
     return tf.purpose_by_num.get(num)
 
 
+def techGetLP(tf, lpp, purpose=None):
+    """The layer-purpose pair ("layer" "purpose"), or nil if the tech does not
+    define both. (Virtuoso returns an LP object; callers here only test it.)"""
+    if purpose is None and isinstance(lpp, (list, tuple)):
+        lpp, purpose = lpp[0], (lpp[1] if len(lpp) > 1 else 'drawing')
+    if tf is None or tf.layer_num(lpp) is None:
+        return None
+    if purpose not in tf.purpose_by_name:
+        return None
+    return [lpp, purpose]
+
+
 def techGetSpacingRule(tf, rule, layer1, layer2=None):
     layers = [layer1] if layer2 is None else [layer1, layer2]
     c = tf.find_rule(rule, layers, ordered=False)
@@ -170,7 +182,7 @@ def techGetParam(tf, name):
 
 FUNCTIONS = [techGetTechFile, techGetLayerNum, techGetLayerName, techGetLayerAbbrev,
              techGetPurposeNum, techGetPurposeName, techGetSpacingRule,
-             techGetOrderedSpacingRule, techGetMfgGridResolution, techGetParam]
+             techGetOrderedSpacingRule, techGetMfgGridResolution, techGetParam, techGetLP]
 
 
 def register(procedures, path):

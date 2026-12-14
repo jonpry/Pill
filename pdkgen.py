@@ -10,7 +10,7 @@
 
 """Generate SKILL++ PCells from an OpenAccess library with Pill.
 
-Needs the library's SKILL++ context decompiled (binary/daenerys, plus
+A library whose PCells call into a SKILL++ context needs it decompiled (binary/daenerys, plus
 binary/ctxheap.py for the classes and method tables). For each cell, the
 pcGenCell procedure stored in its layout.oa is run with the parameter
 defaults it contains (and the supermaster's own parameter values, when the
@@ -18,7 +18,7 @@ layout stores them); the CDF and cell properties come from its data.dm,
 instance masters from the library's layout.oa files. Each cell starts from
 the loaded state, so a batch gives the same results as single runs.
 
-  pdkgen.py --lib LIB --context heap.il --il DIR [--context ... --il ...] cell [cell ...]
+  pdkgen.py --lib LIB [--context heap.il --il DIR ...] cell [cell ...]
             [--out DIR] [--check] [--stub NAME ...] [--set NAME=VALUE ...]
 
 --set binds a SKILL global that the library expects its site environment to
@@ -48,7 +48,7 @@ from oadb.layout import LayoutData, Path, Polygon, Rect, Text
 
 def pcgencell_procedure(text):
     """The procedure(pcGenCell ...) form out of a PCell's SKILL text."""
-    i = text.find('procedure(pcGenCell')
+    i = re.search(r'procedure\(\s*pcGenCell', text).start()
     depth, j = 0, i
     in_str = False
     while j < len(text):
@@ -410,9 +410,9 @@ def main():
     ap.add_argument('cells', nargs='+')
     ap.add_argument('--lib', required=True, help='OpenAccess library directory')
     ap.add_argument('--tech', help='tech.db (default: LIB/tech.db)')
-    ap.add_argument('--context', required=True, action='append',
+    ap.add_argument('--context', action='append', default=[],
                     help='heap dump from binary/ctxheap.py (repeat for several contexts)')
-    ap.add_argument('--il', required=True, action='append',
+    ap.add_argument('--il', action='append', default=[],
                     help='directory of decompiled .il files, one per --context, same order')
     ap.add_argument('--out', help='write CELL.gds here')
     ap.add_argument('--check', action='store_true', help='compare with the saved layout')

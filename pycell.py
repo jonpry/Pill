@@ -2426,5 +2426,7 @@ def install(skill, tech=None):
         skill.procedures[n] = f
     for n in NILS:
         skill.procedures[n] = _nil
+    import cdsvia
+    skill.procedures['_dbiPDDCreateCdsVia'] = cdsvia._dbiPDDCreateCdsVia
     for k, v in VARIABLES.items():
         skill.variables[k] = v

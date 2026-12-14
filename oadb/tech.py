@@ -205,6 +205,23 @@ Derived = namedtuple('Derived', 'op layer1 layer2 params')
 Purpose = namedtuple('Purpose', 'name number builtin index')
 
 
+class _EmptyTable:
+    """Stand-in for a value sub-table that the database does not have."""
+    count = 0
+
+    def __init__(self):
+        self.cols = {}
+
+    def is_array(self, cid):
+        return False
+
+    def array(self, cid):
+        return []
+
+    def raw(self, cid, fmt, n=None):
+        return []
+
+
 class TechDB(OADatabase):
     def __init__(self, path):
         super().__init__(path)
@@ -234,7 +251,20 @@ class TechDB(OADatabase):
         """Resolve a name-column reference."""
         if not ref:
             return None
-        return self.strings.get(ref + NAME_REF_BIAS)
+        return self.strings.get(ref + self._name_bias())
+
+    def _name_bias(self):
+        """Name references point a fixed distance before their string: 0x17
+        in OA 22.50+ databases, 0x13 in older ones (22.43). Pick the one that
+        resolves every layer name."""
+        if not hasattr(self, '_bias'):
+            self._bias = NAME_REF_BIAS
+            t = self.ctable(LAYER_TABLE)
+            refs = [r for r in t.array(0x301)[:t.count] if r]
+            if refs:
+                hits = lambda b: sum(r + b in self.strings for r in refs)
+                self._bias = max((NAME_REF_BIAS, 0x13), key=hits)
+        return self._bias
 
     def ctable(self, tid):
         """The table with this id parsed as a ColumnTable (cached)."""
@@ -252,14 +282,17 @@ class TechDB(OADatabase):
         if hasattr(self, '_vcols'):
             return self._vcols
         t = self.ctable(VALUE_TABLE)
-        sub = lambda cls: t.nested(VALUE_CLASSES[cls][1])
+        def sub(cls):
+            cid = VALUE_CLASSES[cls][1]
+            # an older or sparser database leaves out the types it never uses
+            return t.nested(cid) if cid in t.col_range else _EmptyTable()
 
         def packed_or(n, cid, default):
             return n.array(cid) if n.is_array(cid) and n.array(cid) else [default] * n.count
 
         def var(n, cid, elem='i'):
-            d = n.cols[cid]
-            if struct.unpack_from('<I', d, 4)[0] == 0:     # empty column
+            d = n.cols.get(cid)
+            if d is None or struct.unpack_from('<I', d, 4)[0] == 0:     # empty column
                 return [()] * n.count
             return var_arrays(d, n.count, elem)
 

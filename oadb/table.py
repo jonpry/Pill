@@ -221,7 +221,18 @@ class AppDefTable:
             default = struct.unpack_from('<%dI' % ndef, buf, dpos)
             dpos += 4 * ndef
             self.defs[ref] = (typ, default)
-        base = dpos     # columns start right after the definitions, no skew
+        # Columns start right after the definitions, except that older
+        # databases (OA 22.43) keep one more default word: find the skew from
+        # the first AppDef column's encoding marker.
+        base = dpos
+        for i, o in zip(ids, offs):
+            if o != ABSENT and i & APPDEF_ID_FLAG:
+                for skew in (0, 4):
+                    m = struct.unpack_from('<I', buf, base + skew + o)[0]
+                    if m in (APPDEF_DENSE, APPDEF_SPARSE):
+                        base += skew
+                        break
+                break
 
         self.cols = {}
         for i, o, z in zip(ids, offs, sizes):
