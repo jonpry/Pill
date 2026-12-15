@@ -102,3 +102,20 @@ If an OpenAccess install with Tcl bindings is available (Synopsys PyCell Studio 
     python3 -m oadb.oracle.compare --dm lib/cell/data.dm /tmp/dm.txt
 
 To answer a PCell's tech file queries from a tech.db, set `tech_db = "pdk/tech.db"` in entry.py (or call `interp.load_tech(path)` after `interp.init()`). This installs `techGetTechFile`, `techGetLayerNum`/`Name`/`Abbrev`, `techGetPurposeNum`/`Name`, `techGetSpacingRule`, `techGetOrderedSpacingRule`, `techGetMfgGridResolution` and `techGetParam` (see `oadb/skill.py` for how rules are looked up). Distances come back in user units. `techParams` are not decoded yet, so `techGetParam` only knows the tech properties such as `cadGrid`.
+
+## Python PyCells
+Libraries whose PCells are Python "PyCells" (the DLO API: `from cni.dlo import *`, classes derived from `DloGen`) can be generated without the vendor runtime:
+
+```
+python3 pycellgen.py --lib /path/to/oalib CELL [name=value ...] [--params-json '{...}'] -o cell.gds
+```
+
+The library directory must hold the cells' `data.dm` (CDF and property bag), the `tech.db`, and the PyCell code packages (`<lib>/<package>/__init__.py` defining `definePcells(lib)`). `--props DIR` adds directories searched for cell `data.dm` files the library lacks.
+`--list-params` prints the cell's parameters and defaults. `name=value` values take the type of the parameter's default (many PDK parameters are strings such as `100n`); `--params-json` passes exact types. Unknown parameter names are reported and ignored.
+
+- `cni/` is a Python 3 implementation of the PyCell API (geometry, components, instances, hierarchical references, pins and terminals, parameters, technology access). Its behaviour, including rounding and snapping details, was matched against the original runtime by probing.
+- `cni/_coord.py` stands in for the native integer-coordinate module (`_coord_<platform>`) that iPDK PyCell code imports.
+- `py2load.py` imports Python 2 PyCell code: lib2to3 for syntax, plus an AST pass for semantics that differ silently (integer `/`, `round()`, ordering against `None`, `sort(cmp=)`, StopIteration ending generators, implicit relative imports). Converted code is cached in `~/.cache/pill/py2`.
+- Output goes through klayout: OA layer numbers as GDS layers, datatype 0 for the drawing purpose and the purpose number otherwise.
+
+Not supported yet: the design-rule driven operations (`fgPlace`, `fgMinSpacing`, ...), `Contact`, `ContactRing`, `Bar`, `RoutePath`, and round path ends.
