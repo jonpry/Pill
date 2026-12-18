@@ -6,10 +6,13 @@
   
 ## Requirements
 - Python 3.7+
-- Klayout built with Python 3.7+
-- Parsimonious, eg. pip3 install parsimonious
-- Python bytecode package, eg. pip3 install bytecode
-- G++ for CDB/Virtuso binary tools
+- KLayout's Python module: `python3 -m pip install klayout` (the standalone package provides `klayout.db` and `klayout.lib`; there is no need to build KLayout). Install it with the same `python3` that runs Pill: `ModuleNotFoundError: No module named 'klayout.db'` usually means it went to another interpreter.
+- Parsimonious, eg. `python3 -m pip install parsimonious`
+- Python bytecode package, eg. `python3 -m pip install bytecode`
+- For Python 2 PyCells: `lib2to3` (Python 3.12 and older), or `python3 -m pip install fissix` where it is missing (Python 3.13 removed it)
+- G++ for CDB/Virtuoso binary tools
+
+`daenerys` reads 64-bit context files only. Virtuoso installs keep those in a `64bit/` directory beside the 32-bit ones.
    
 ## CDB Examples
 1. Run 'git submbodule update --init' to download the example PDK

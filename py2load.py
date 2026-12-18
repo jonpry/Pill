@@ -12,7 +12,7 @@
 A PyCell package is a directory of Python 2 modules that import each other
 by bare name (implicit relative imports). load_package() puts the
 directory first on sys.path, and a finder converts each of its modules on
-import: lib2to3 for the syntax, then an AST pass for the semantics that
+import: lib2to3 (or fissix) for the syntax, then an AST pass for the semantics that
 differ silently (integer '/', round(), comparisons with None, ...).
 Converted code is cached by source hash.
 """
@@ -33,17 +33,34 @@ CACHE = os.path.join(os.environ.get('XDG_CACHE_HOME', os.path.expanduser('~/.cac
 
 # Left out: imports by bare name stay as they are (the package directory
 # is searched first).
-_SKIP = {'lib2to3.fixes.fix_import'}
+_SKIP = {'fixes.fix_import'}
 _tool = None
+
+
+def _refactor_module():
+    """lib2to3, or its maintained fork fissix where lib2to3 is gone
+    (Python 3.13 removed it; some distributions package it separately)."""
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        try:
+            from lib2to3 import refactor
+            return refactor, 'lib2to3'
+        except ImportError:
+            pass
+        try:
+            from fissix import refactor
+            return refactor, 'fissix'
+        except ImportError:
+            raise ImportError('Python 2 PyCells need lib2to3 (Python 3.12 and older) '
+                              'or its fork fissix: pip install fissix') from None
 
 
 def _refactor(src, name):
     global _tool
     if _tool is None:
-        with warnings.catch_warnings():
-            warnings.simplefilter('ignore')
-            from lib2to3 import refactor
-        fixers = [f for f in refactor.get_fixers_from_package('lib2to3.fixes') if f not in _SKIP]
+        refactor, pkg = _refactor_module()
+        fixers = [f for f in refactor.get_fixers_from_package(pkg + '.fixes')
+                  if f[len(pkg) + 1:] not in _SKIP]
         _tool = refactor.RefactoringTool(fixers)
     if not src.endswith('\n'):
         src += '\n'
@@ -257,7 +274,10 @@ def _as_load(t):
 
 
 def compile_py2(src, filename):
-    tree = ast.parse(convert(src, filename), filename)
+    # Python 2 accepted unknown escapes like '\.' silently; 3.12+ warns
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', SyntaxWarning)
+        tree = ast.parse(convert(src, filename), filename)
     tree = ast.fix_missing_locations(_Py2Ops().visit(tree))
     return compile(tree, filename, 'exec', dont_inherit=True)
 
@@ -318,6 +338,23 @@ class _Finder(importlib.abc.MetaPathFinder):
 
 finder = _Finder()
 sys.meta_path.insert(0, finder)
+
+# Python 2 code imports 'imp', which Python 3.12 removed. A stand-in with the
+# commonly used calls, where the interpreter has none.
+if importlib.util.find_spec('imp') is None:
+    import types
+    _imp = types.ModuleType('imp')
+    _imp.reload = importlib.reload
+    _imp.new_module = types.ModuleType
+
+    def _load_source(name, path):
+        spec = importlib.util.spec_from_file_location(name, path)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        spec.loader.exec_module(mod)
+        return mod
+    _imp.load_source = _load_source
+    sys.modules['imp'] = _imp
 
 
 def load_package(directory):

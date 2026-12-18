@@ -1626,9 +1626,26 @@ int main(int argc, char** argv){
    fseek(f,0,SEEK_END);
    size_t sz = ftell(f);
    fseek(f,0,SEEK_SET);
-   buf = (uint8_t*)valloc(sz);
-   fread(buf,sz,1,f);
+   //zero padding past the end, so a short read of the last block stays in bounds
+   buf = (uint8_t*)valloc(sz + 4096);
+   memset(buf, 0, sz + 4096);
+   if(fread(buf,1,sz,f) != sz){
+       fprintf(stderr, "Could not read %s\n", args::get(input).c_str());
+       return 1;
+   }
    fclose(f);
+
+   //Only the 64-bit context layout is understood. A malformed or other file
+   //must stop here: walking it with the wrong offsets reads far out of bounds.
+   auto bad = [&](const char* why){
+       fprintf(stderr, "%s: %s\n", args::get(input).c_str(), why);
+       exit(1);
+   };
+   if(sz < 0x98)
+       bad("too short to be a context file");
+   if(*(uint16_t*)&buf[0] == 0x32 && *(uint16_t*)&buf[2] != 0)
+       bad("this is a 32-bit context; daenerys reads 64-bit contexts only "
+           "(Virtuoso installs keep those in a 64bit/ directory beside the 32-bit ones)");
 
 //   buf -= 8;
    uint64_t ofst=0;
@@ -1659,9 +1676,14 @@ int main(int argc, char** argv){
 
    printf("lname 0x%lX\n", 0x12717-0xffc8+orig_strtab);
 
+   if(hdr_size > sz || 0x98 + (uint64_t)nblocks*8 > sz)
+       bad("header does not fit the file; not a 64-bit context?");
+
    ofst+=hdr_size;
    //exit(0);
    for(uint32_t i = 0; i < nblocks; i++){
+       if(ofst + 0x20 > sz)
+           bad("block table runs past the end of the file; not a 64-bit context?");
 
        uint8_t *ukn8 = (uint8_t*)&buf[ofst];
        uint16_t *ukn16 = (uint16_t*)&buf[ofst];
@@ -1672,8 +1694,10 @@ int main(int argc, char** argv){
        uint16_t cell_type = ukn16[1];
        uint64_t orig_addr = *(uint64_t*)&buf[0x98+i*8];
 
-       assert(block_size <= 4096);
- 
+       if(block_size > 4096 || cell_size == 0)
+           bad("bad block header; not a 64-bit context?");
+       if(ofst + 0x20 + (block_size / cell_size) * cell_size > sz)
+           bad("block runs past the end of the file; truncated?");
 
        //Blocks are limited to 4k in size and get mapped to a new page
        uint8_t* new_block = (uint8_t*)valloc(4096);
@@ -1758,6 +1782,8 @@ int main(int argc, char** argv){
    }
    strtab = ofst;
    ofst += nstrings;
+   if(ofst + 8 > sz)
+       bad("string table runs past the end of the file; truncated?");
  
    //Some context files (e.g. version 0x259 .pce) have a zero word before
    //the code array
